@@ -52,6 +52,7 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage').then(module => ({
 const CustomerTicketsLayout = lazy(() => import('./layouts/CustomerTicketsLayout').then(module => ({ default: module.CustomerTicketsLayout })));
 const CustomerTicketsDashboard = lazy(() => import('./modules/customer-tickets/CustomerTicketsDashboard').then(module => ({ default: module.CustomerTicketsDashboard })));
 const OpenTickets = lazy(() => import('./modules/customer-tickets/OpenTickets').then(module => ({ default: module.OpenTickets })));
+const ResendTickets = lazy(() => import('./modules/customer-tickets/ResendTickets').then(module => ({ default: module.ResendTickets })));
 const ResolvedTickets = lazy(() => import('./modules/customer-tickets/ResolvedTickets').then(module => ({ default: module.ResolvedTickets })));
 const AddTicket = lazy(() => import('./modules/customer-tickets/AddTicket').then(module => ({ default: module.AddTicket })));
 const TicketDetails = lazy(() => import('./modules/customer-tickets/TicketDetails').then(module => ({ default: module.TicketDetails })));
@@ -158,6 +159,7 @@ function App() {
                     <Route index element={<Navigate to="dashboard" replace />} />
                     <Route path="dashboard" element={<CustomerTicketsDashboard />} />
                     <Route path="open" element={<OpenTickets />} />
+                    <Route path="resend" element={<ResendTickets />} />
                     <Route path="resolved" element={<ResolvedTickets />} />
                     <Route path="new" element={<AddTicket />} />
                     <Route path=":id" element={<TicketDetails />} />

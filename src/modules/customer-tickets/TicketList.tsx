@@ -1,10 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, AlertCircle, Clock, Eye, CheckCircle2, X, Edit, FileText, Calendar as CalendarIcon, Download, Upload, Trash2, RefreshCw, AlertTriangle, Check } from 'lucide-react';
+import { Search, AlertCircle, Clock, Eye, CheckCircle2, X, Edit, FileText, Calendar as CalendarIcon, Download, Upload, Trash2, RefreshCw, AlertTriangle, Check, PackageCheck } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import type { CustomerTicket, CustomIssueTypeRecord } from '../../types/customer-tickets';
 import { customerTicketsService, downloadFileBlob } from '../../services/customerTicketsService';
-import { DEFAULT_ISSUE_TYPES, getSubIssueLabel } from '../../config/ticketConfig';
+import { DEFAULT_ISSUE_TYPES, getSubIssueLabel, isResendProductTicket } from '../../config/ticketConfig';
 import { DateRangePickerModal, DateRange } from '../../components/ui/DateRangePickerModal';
 import { ConfirmResolutionModal } from './ConfirmResolutionModal';
 import toast from 'react-hot-toast';
@@ -14,6 +14,7 @@ interface TicketListProps {
   title: string;
   subtitle: string;
   emptyMessage: string;
+  showResolutionFilter?: boolean;
   onTicketUpdated?: () => void;
 }
 
@@ -22,12 +23,15 @@ export const TicketList: React.FC<TicketListProps> = ({
   title, 
   subtitle, 
   emptyMessage,
+  showResolutionFilter,
   onTicketUpdated 
 }) => {
   const navigate = useNavigate();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [issueFilter, setIssueFilter] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('');
+  const [resolutionFilter, setResolutionFilter] = useState('');
   const [dateRange, setDateRange] = useState<DateRange | null>(null);
   const [showDatePicker, setShowDatePicker] = useState(false);
 
@@ -83,6 +87,16 @@ export const TicketList: React.FC<TicketListProps> = ({
       
     const matchesStatus = statusFilter ? ticket.status === statusFilter : true;
     const matchesIssue = issueFilter ? ticket.issueType === issueFilter : true;
+    const matchesPriority = priorityFilter ? ticket.priority === priorityFilter : true;
+
+    // Resolution Filter Match (Resolution Required: Resend Product vs Refund Amount)
+    let matchesResolution = true;
+    if (resolutionFilter === 'Resend Product') {
+      matchesResolution = isResendProductTicket(ticket);
+    } else if (resolutionFilter === 'Refund Amount') {
+      const sub = (ticket.subIssue || '').trim().toLowerCase();
+      matchesResolution = (sub === 'refund amount' || sub.startsWith('refund')) && !isResendProductTicket(ticket);
+    }
 
     // Date Range Match
     let matchesDate = true;
@@ -93,7 +107,7 @@ export const TicketList: React.FC<TicketListProps> = ({
       matchesDate = ticketTime >= startTime && ticketTime <= endTime;
     }
 
-    return matchesSearch && matchesStatus && matchesIssue && matchesDate;
+    return matchesSearch && matchesStatus && matchesIssue && matchesPriority && matchesResolution && matchesDate;
   });
 
   const formatAmount = (val?: number | null) => {
@@ -338,6 +352,33 @@ export const TicketList: React.FC<TicketListProps> = ({
             ))}
           </select>
 
+          {/* Priority Filter */}
+          <select
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value)}
+            className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none cursor-pointer"
+          >
+            <option value="">All Priorities</option>
+            <option value="Low">Low</option>
+            <option value="Medium">Medium</option>
+            <option value="High">High</option>
+            <option value="Urgent">Urgent</option>
+          </select>
+
+          {/* Resolution Filter (NEW) */}
+          {(showResolutionFilter || title === 'Resolved Tickets') && (
+            <select
+              value={resolutionFilter}
+              onChange={(e) => setResolutionFilter(e.target.value)}
+              className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none cursor-pointer"
+              title="Filter by Resolution Type"
+            >
+              <option value="">All Resolutions</option>
+              <option value="Resend Product">Resend Product</option>
+              <option value="Refund Amount">Refund Amount</option>
+            </select>
+          )}
+
           {/* Date Range Filter Button */}
           {dateRange ? (
             <div className="flex items-center gap-1 bg-primary/10 border border-primary/30 rounded-xl px-3 py-2 text-primary font-semibold text-sm">
@@ -369,30 +410,46 @@ export const TicketList: React.FC<TicketListProps> = ({
         {filteredTickets.length === 0 ? (
           <Card className="p-12 text-center flex flex-col items-center text-muted">
             <AlertCircle size={48} className="mb-4 opacity-50" />
-            <p>{emptyMessage}</p>
+            <p>
+              {searchTerm || statusFilter || issueFilter || priorityFilter || resolutionFilter || dateRange
+                ? 'No tickets found matching the selected filters.'
+                : emptyMessage}
+            </p>
           </Card>
         ) : (
-          filteredTickets.map(ticket => (
-            <Card 
-              key={ticket.id} 
-              className="p-5 hover:border-primary/50 transition-colors"
-            >
-              <div className="flex flex-col lg:flex-row justify-between gap-4">
-                <div className="space-y-3 flex-1">
-                  <div className="flex items-center gap-3 flex-wrap">
-                    <span className="font-bold text-white text-lg">{ticket.ticketId}</span>
-                    <span className={`px-2.5 py-1 rounded-md text-xs font-semibold border ${getStatusColor(ticket.status)}`}>
-                      {ticket.status}
-                    </span>
-                    <span className={`px-2.5 py-1 rounded-md text-xs font-semibold ${getPriorityColor(ticket.priority)}`}>
-                      {ticket.priority} Priority
-                    </span>
-                    {isOverdue(ticket) && (
-                      <span className="px-2.5 py-1 rounded-md text-xs font-semibold bg-red-500/20 text-red-400 border border-red-500/30 flex items-center gap-1">
-                        <Clock size={12} /> Overdue
+          filteredTickets.map(ticket => {
+            const isResendDelivered = ticket.status === 'Resolved' && isResendProductTicket(ticket);
+            return (
+              <Card 
+                key={ticket.id} 
+                className={`p-5 transition-all duration-200 ${
+                  isResendDelivered 
+                    ? 'border-l-4 border-l-emerald-500 bg-gradient-to-r from-emerald-950/25 via-emerald-950/10 to-card border-emerald-500/30 hover:border-emerald-500/60 shadow-md shadow-emerald-950/20' 
+                    : 'hover:border-primary/50'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row justify-between gap-4">
+                  <div className="space-y-3 flex-1">
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <span className="font-bold text-white text-lg">{ticket.ticketId}</span>
+                      <span className={`px-2.5 py-1 rounded-md text-xs font-semibold border flex items-center gap-1 ${getStatusColor(ticket.status)}`}>
+                        {ticket.status === 'Resolved' && <CheckCircle2 size={13} className="text-emerald-400" />}
+                        {ticket.status}
                       </span>
-                    )}
-                  </div>
+                      {isResendDelivered && (
+                        <span className="px-2.5 py-1 rounded-md text-xs font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 flex items-center gap-1.5 shadow-sm">
+                          <PackageCheck size={14} className="text-emerald-400" /> RESEND DELIVERED
+                        </span>
+                      )}
+                      <span className={`px-2.5 py-1 rounded-md text-xs font-semibold ${getPriorityColor(ticket.priority)}`}>
+                        {ticket.priority} Priority
+                      </span>
+                      {isOverdue(ticket) && (
+                        <span className="px-2.5 py-1 rounded-md text-xs font-semibold bg-red-500/20 text-red-400 border border-red-500/30 flex items-center gap-1">
+                          <Clock size={12} /> Overdue
+                        </span>
+                      )}
+                    </div>
 
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
                     <div>
@@ -464,9 +521,10 @@ export const TicketList: React.FC<TicketListProps> = ({
                 </div>
               </div>
             </Card>
-          ))
-        )}
-      </div>
+          );
+        })
+      )}
+    </div>
 
       {/* VIEW TICKET DETAILS MODAL */}
       {viewingTicket && (
@@ -626,16 +684,27 @@ export const TicketList: React.FC<TicketListProps> = ({
                 <div className="space-y-3 pt-3 border-t border-border/50">
                   <div className="flex items-center gap-2 text-emerald-400">
                     <CheckCircle2 size={18} />
-                    <h4 className="text-xs font-bold uppercase tracking-wider">Resolution Details</h4>
+                    <h4 className="text-xs font-bold uppercase tracking-wider">
+                      {isResendProductTicket(viewingTicket) ? 'Resend Delivery & Resolution Details' : 'Resolution Details'}
+                    </h4>
                   </div>
                   
                   <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl p-4 space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       <div>
-                        <p className="text-xs text-muted mb-1">Resolved On</p>
+                        <p className="text-xs text-muted mb-1">
+                          {isResendProductTicket(viewingTicket) ? 'Delivered & Resolved On' : 'Resolved On'}
+                        </p>
                         <p className="text-emerald-300 font-semibold text-sm">
                           {viewingTicket.resolvedAt ? new Date(viewingTicket.resolvedAt).toLocaleString() : 'Recorded as Resolved'}
                         </p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-muted mb-1">Resolution Outcome</p>
+                        <span className="px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 inline-flex items-center gap-1.5">
+                          <CheckCircle2 size={13} />
+                          {isResendProductTicket(viewingTicket) ? 'Resend Delivered' : 'Resolved'}
+                        </span>
                       </div>
                       <div>
                         <p className="text-xs text-muted mb-1">Payment Proof</p>

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Save, ArrowLeft, Trash2, Image as ImageIcon, RefreshCw, X, Download, Upload, FileText, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Save, ArrowLeft, Trash2, Image as ImageIcon, RefreshCw, X, Download, Upload, FileText, CheckCircle2, AlertCircle, PackageCheck } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import { customerTicketsService, downloadFileBlob } from '../../services/customerTicketsService';
 import type { CustomerTicket, TicketStatus, IssueType, TicketPriority, TicketPlatform, CustomIssueTypeRecord } from '../../types/customer-tickets';
-import { DEFAULT_ISSUE_TYPES, getSubOptionsForIssueType, hasSubOptions, getSubIssueLabel } from '../../config/ticketConfig';
+import { DEFAULT_ISSUE_TYPES, getSubOptionsForIssueType, hasSubOptions, getSubIssueLabel, isResendProductTicket } from '../../config/ticketConfig';
 import { AddCategoryModal } from './AddCategoryModal';
 import { ConfirmResolutionModal } from './ConfirmResolutionModal';
 import toast from 'react-hot-toast';
@@ -396,7 +396,21 @@ export const TicketDetails = () => {
           <ArrowLeft size={20} />
         </button>
         <div>
-          <h1 className="text-2xl font-bold text-white">Ticket {ticket.ticketId}</h1>
+          <div className="flex items-center gap-3 flex-wrap">
+            <h1 className="text-2xl font-bold text-white">Ticket {ticket.ticketId}</h1>
+            <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+              ticket.status === 'Resolved' 
+                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' 
+                : 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
+            }`}>
+              {ticket.status}
+            </span>
+            {ticket.status === 'Resolved' && isResendProductTicket(ticket) && (
+              <span className="px-2.5 py-1 rounded-md text-xs font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 flex items-center gap-1.5 shadow-sm">
+                <PackageCheck size={14} className="text-emerald-400" /> RESEND DELIVERED
+              </span>
+            )}
+          </div>
           <p className="text-muted text-sm mt-1">Logged on {new Date(ticket.createdAt).toLocaleString()}</p>
         </div>
       </div>
@@ -511,9 +525,18 @@ export const TicketDetails = () => {
           {/* RESOLUTION DETAILS CARD (FOR RESOLVED TICKETS) */}
           {ticket.status === 'Resolved' && (
             <Card className="p-6 border-emerald-500/30 bg-emerald-500/5">
-              <div className="flex items-center gap-2.5 border-b border-emerald-500/20 pb-3 mb-4 text-emerald-400">
-                <CheckCircle2 size={22} />
-                <h3 className="text-lg font-bold text-white">Resolution Details</h3>
+              <div className="flex items-center justify-between border-b border-emerald-500/20 pb-3 mb-4 text-emerald-400">
+                <div className="flex items-center gap-2.5">
+                  <CheckCircle2 size={22} />
+                  <h3 className="text-lg font-bold text-white">
+                    {isResendProductTicket(ticket) ? 'Resend Delivery & Resolution Details' : 'Resolution Details'}
+                  </h3>
+                </div>
+                {isResendProductTicket(ticket) && (
+                  <span className="px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1.5">
+                    <PackageCheck size={13} className="text-emerald-400" /> Resend Delivered
+                  </span>
+                )}
               </div>
               <div className="space-y-4 text-sm">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
