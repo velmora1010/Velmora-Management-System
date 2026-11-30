@@ -497,6 +497,9 @@ export class CombinedStatementExtractor {
         let depositX = -1;
         let balanceX = -1;
 
+        const itemCenter = (item: PdfTextItem): number =>
+          item.x + (item.width && item.width > 0 ? item.width / 2 : 0);
+
         for (let i = headerStartRow; i <= headerEndRow; i++) {
           for (const item of visualRows[i]) {
             const t = item.text.toLowerCase().trim();
@@ -516,15 +519,15 @@ export class CombinedStatementExtractor {
               withdrawalX === -1 &&
               (t.includes('withdra') || t.includes('debit') || t === 'dr' || t === '(dr)')
             ) {
-              withdrawalX = item.x;
+              withdrawalX = itemCenter(item);
             }
             if (
               depositX === -1 &&
               (t.includes('deposit') || t.includes('credit') || t === 'cr' || t === '(cr)')
             ) {
-              depositX = item.x;
+              depositX = itemCenter(item);
             }
-            if (balanceX === -1 && t.includes('balance')) balanceX = item.x;
+            if (balanceX === -1 && t.includes('balance')) balanceX = itemCenter(item);
           }
         }
 
@@ -605,10 +608,22 @@ export class CombinedStatementExtractor {
 
       const dataRows = headerEndRow !== -1 ? visualRows.slice(headerEndRow + 1) : visualRows;
 
-      const getColumnFromBounds = (x: number): ColKey | null => {
+      const numericRegionStartX =
+        globalColBounds?.withdrawal?.xMin ??
+        globalColBounds?.deposit?.xMin ??
+        globalColBounds?.balance?.xMin ??
+        Number.POSITIVE_INFINITY;
+
+      const getColumnFromBounds = (item: PdfTextItem): ColKey | null => {
         if (!globalColBounds) return null;
+        // Text columns are left-aligned (use item.x), whereas numeric Dr/Cr/Balance columns
+        // are right-aligned so short wrapped decimal fragments need horizontal center matching.
+        const lookupX =
+          item.x >= numericRegionStartX
+            ? item.x + (item.width && item.width > 0 ? item.width / 2 : 0)
+            : item.x;
         for (const [col, b] of Object.entries(globalColBounds)) {
-          if (b && x >= b.xMin && x < b.xMax) {
+          if (b && lookupX >= b.xMin && lookupX < b.xMax) {
             return col as ColKey;
           }
         }
@@ -647,7 +662,7 @@ export class CombinedStatementExtractor {
         };
 
         for (const item of row) {
-          const colName = getColumnFromBounds(item.x);
+          const colName = getColumnFromBounds(item);
           if (colName) {
             logicalRow[colName] += (logicalRow[colName] ? ' ' : '') + item.text;
           }
@@ -657,21 +672,49 @@ export class CombinedStatementExtractor {
       }
     }
 
-    // Merge wrapped continuation rows (remarks / posted time) onto the preceding transaction row
+    // Merge wrapped continuation rows (remarks, posted time, and split decimal amounts/balances)
+    // onto the preceding transaction row without merging separate dated or orphan rows.
+    const isIncompleteMoney = (val: string): boolean => /\d\.$/.test(val.trim());
+    const isDecimalContinuation = (val: string): boolean => /^\d{1,2}$/.test(val.trim());
+    const joinMoneyFragment = (prevVal: string, nextVal: string): string => {
+      const p = prevVal.trim();
+      const n = nextVal.trim();
+      if (!p) return n;
+      if (!n) return p;
+      return isIncompleteMoney(p) && isDecimalContinuation(n) ? `${p}${n}` : `${p} ${n}`;
+    };
+
     const mergedRows: RawLogicalRow[] = [];
     for (const row of allLogicalRows) {
       const hasDate = Boolean(row.transactionDate.trim());
       const hasWithdrawal = Boolean(row.withdrawal.trim());
       const hasDeposit = Boolean(row.deposit.trim());
+      const hasBalance = Boolean(row.balance.trim());
       const hasRemarks = Boolean(row.remarks.trim());
       const hasPosted = Boolean(row.postedDate.trim());
 
-      if (!hasDate && !hasWithdrawal && !hasDeposit && (hasRemarks || hasPosted)) {
-        if (mergedRows.length > 0) {
-          const prev = mergedRows[mergedRows.length - 1];
-          if (hasRemarks) prev.remarks = `${prev.remarks} ${row.remarks.trim()}`.trim();
-          if (hasPosted) prev.postedDate = `${prev.postedDate} ${row.postedDate.trim()}`.trim();
-        }
+      const prev = mergedRows.length > 0 ? mergedRows[mergedRows.length - 1] : null;
+      const canMergeWithdrawal =
+        !hasWithdrawal ||
+        (prev !== null && isIncompleteMoney(prev.withdrawal) && isDecimalContinuation(row.withdrawal));
+      const canMergeDeposit =
+        !hasDeposit ||
+        (prev !== null && isIncompleteMoney(prev.deposit) && isDecimalContinuation(row.deposit));
+      const canMergeBalance =
+        prev !== null && hasBalance && isIncompleteMoney(prev.balance) && isDecimalContinuation(row.balance);
+
+      if (
+        !hasDate &&
+        prev !== null &&
+        canMergeWithdrawal &&
+        canMergeDeposit &&
+        (hasRemarks || hasPosted || hasWithdrawal || hasDeposit || canMergeBalance)
+      ) {
+        if (hasRemarks) prev.remarks = `${prev.remarks} ${row.remarks.trim()}`.trim();
+        if (hasPosted) prev.postedDate = `${prev.postedDate} ${row.postedDate.trim()}`.trim();
+        if (hasWithdrawal) prev.withdrawal = joinMoneyFragment(prev.withdrawal, row.withdrawal);
+        if (hasDeposit) prev.deposit = joinMoneyFragment(prev.deposit, row.deposit);
+        if (canMergeBalance) prev.balance = joinMoneyFragment(prev.balance, row.balance);
       } else if (hasDate || hasWithdrawal || hasDeposit) {
         mergedRows.push({ ...row });
       }
