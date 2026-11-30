@@ -26,6 +26,7 @@ export const ResolvedTickets = () => {
       title="Resolved Tickets"
       subtitle="History of closed customer issues."
       emptyMessage="No resolved tickets found."
+      showResolutionFilter={true}
       onTicketUpdated={loadTickets}
     />
   );
