@@ -11,6 +11,11 @@ import {
   sanitizeCategoryPathForRpc,
   type ExpenseCategoryPath,
 } from '../../modules/finance/services/expenseCategoryPathUtils';
+import {
+  DEFAULT_IN_CHUNK_SIZE,
+  fetchAllPaginated,
+  fetchInChunks,
+} from '../../modules/finance/services/supabasePaginationUtils';
 
 export interface ExpenseInsertFailure {
   sequence?: number;
@@ -529,31 +534,37 @@ export const useExpenses = () => {
     setPathError(null);
     try {
       console.log('Loading', SUPABASE_TABLES.expenses, '...');
-      let { data: fetchResult, error: fetchError } = await supabase
-        .from(SUPABASE_TABLES.expenses)
-        .select('*')
-        .eq('status', 'active')
-        .order('transaction_date', { ascending: false });
-
-      // Fallback if status column doesn't exist
-      if (fetchError && fetchError.code === '42703') {
-        const retry = await supabase
-          .from(SUPABASE_TABLES.expenses)
-          .select('*')
-          .order('transaction_date', { ascending: false });
-        fetchResult = retry.data;
-        fetchError = retry.error;
+      let data: any[] = [];
+      try {
+        data = await fetchAllPaginated((from, to) =>
+          supabase
+            .from(SUPABASE_TABLES.expenses)
+            .select('*')
+            .eq('status', 'active')
+            .order('transaction_date', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to)
+        );
+      } catch (fetchErr: any) {
+        // Fallback if status column doesn't exist
+        if (fetchErr?.code === '42703') {
+          data = await fetchAllPaginated((from, to) =>
+            supabase
+              .from(SUPABASE_TABLES.expenses)
+              .select('*')
+              .order('transaction_date', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to)
+          );
+        } else {
+          console.error('expenses_row fetch error:', fetchErr?.message);
+          throw fetchErr;
+        }
       }
 
-      const data = fetchResult;
-      console.log("Loaded table:", SUPABASE_TABLES.expenses, data?.length, fetchError);
+      console.log('Loaded table:', SUPABASE_TABLES.expenses, data.length);
 
-      if (fetchError) {
-        console.error('expenses_row fetch error:', fetchError.message);
-        throw fetchError;
-      }
-
-      const activeExpenses = (data || []).filter(e => e.status !== 'archived');
+      const activeExpenses = data.filter(e => e.status !== 'archived');
       const expenseIds = activeExpenses
         .map(e => e.id)
         .filter((id): id is string => id != null);
@@ -562,18 +573,24 @@ export const useExpenses = () => {
       let hasPathLoadError = false;
 
       if (expenseIds.length > 0) {
-        const { data: fetchedPaths, error: pathsFetchError } = await supabase
-          .from(SUPABASE_TABLES.expenseCategoryPaths)
-          .select('*')
-          .in('expense_id', expenseIds)
-          .order('sort_order', { ascending: true });
-
-        if (pathsFetchError) {
+        try {
+          pathRows = (await fetchInChunks(
+            expenseIds,
+            DEFAULT_IN_CHUNK_SIZE,
+            (chunkIds, from, to) =>
+              supabase
+                .from(SUPABASE_TABLES.expenseCategoryPaths)
+                .select('*')
+                .in('expense_id', chunkIds)
+                .order('expense_id', { ascending: true })
+                .order('sort_order', { ascending: true })
+                .order('id', { ascending: true })
+                .range(from, to)
+          )) as ExpenseCategoryPath[];
+        } catch (pathsFetchError: any) {
           hasPathLoadError = true;
-          console.error('expense_category_paths fetch error:', pathsFetchError.message);
-          setPathError(`Failed to load multi-category paths: ${pathsFetchError.message}`);
-        } else {
-          pathRows = (fetchedPaths || []) as ExpenseCategoryPath[];
+          console.error('expense_category_paths fetch error:', pathsFetchError?.message);
+          setPathError(`Failed to load multi-category paths: ${pathsFetchError?.message || 'Unknown error'}`);
         }
       }
 

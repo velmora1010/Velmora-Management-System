@@ -80,6 +80,9 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
   const {
     expenses,
     imports: expenseImports,
+    isLoading: isLoadingExpenses,
+    error: expensesError,
+    refreshExpenses,
     uploadBatch: uploadExpenseBatch,
     deleteBatch: deleteExpenseBatch,
     isLoadingImports: isLoadingExpenseImports
@@ -87,6 +90,9 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
   const {
     credits,
     imports: creditImports,
+    isLoading: isLoadingCredits,
+    error: creditsError,
+    refreshCredits,
     uploadBatch: uploadCreditBatch,
     deleteBatch: deleteCreditBatch,
     isLoadingImports: isLoadingCreditImports
@@ -143,12 +149,26 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
 
   const isHistoryView = Boolean(activeHistoryRecord);
 
+  const isHistoryDataLoading =
+    isHistoryView &&
+    ((Boolean(activeHistoryRecord?.expenseBatchId) && isLoadingExpenses) ||
+      (Boolean(activeHistoryRecord?.creditBatchId) && isLoadingCredits));
+
+  const historyLoadError =
+    isHistoryView &&
+    !isHistoryDataLoading &&
+    ((Boolean(activeHistoryRecord?.expenseBatchId) && expensesError) ||
+      (Boolean(activeHistoryRecord?.creditBatchId) && creditsError))
+      ? expensesError || creditsError
+      : null;
+
   const activeRows = useMemo(() => {
     if (activeHistoryRecord) {
+      if (isHistoryDataLoading) return [];
       return reconstructHistoryPreviewRows(activeHistoryRecord, expenses, credits);
     }
     return activeFileId ? rowsByFile[activeFileId] || [] : [];
-  }, [activeHistoryRecord, expenses, credits, activeFileId, rowsByFile]);
+  }, [activeHistoryRecord, isHistoryDataLoading, expenses, credits, activeFileId, rowsByFile]);
 
   const summary = useMemo(() => {
     const debits = activeRows.filter(tx => tx.classification === 'debit');
@@ -958,11 +978,11 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
                     }`}
                   >
                     {filterKey === 'all'
-                      ? `All Transactions (${summary.totalCount})`
+                      ? `All Transactions (${isHistoryDataLoading ? '...' : summary.totalCount})`
                       : filterKey === 'debit'
-                        ? `Debit (Dr) (${summary.debits.length})`
+                        ? `Debit (Dr) (${isHistoryDataLoading ? '...' : summary.debits.length})`
                         : filterKey === 'credit'
-                          ? `Credit (Cr) (${summary.credits.length})`
+                          ? `Credit (Cr) (${isHistoryDataLoading ? '...' : summary.credits.length})`
                           : `Unclassified / Review (${summary.reviewRequiredCount})`}
                   </button>
                 ))}
@@ -979,9 +999,11 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
                     Total Transactions
                   </span>
                   <div className="text-lg font-bold text-slate-100 mt-0.5">
-                    {summary.totalCount}
+                    {isHistoryDataLoading ? '...' : summary.totalCount}
                   </div>
-                  <span className="text-[11px] text-slate-400">Extracted rows</span>
+                  <span className="text-[11px] text-slate-400">
+                    {isHistoryDataLoading ? 'Loading rows...' : 'Extracted rows'}
+                  </span>
                 </div>
                 <div className="w-9 h-9 rounded-xl bg-purple-500/10 text-purple-400 border border-purple-500/20 flex items-center justify-center">
                   <ListChecks size={18} />
@@ -994,10 +1016,12 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
                     Debit Transactions
                   </span>
                   <div className="text-lg font-bold text-slate-100 mt-0.5">
-                    {formatCurrency(summary.debitTotal)}
+                    {isHistoryDataLoading ? '...' : formatCurrency(summary.debitTotal)}
                   </div>
                   <span className="text-[11px] text-slate-400">
-                    {summary.debits.length} Dr ({summary.readyDebits.length} ready)
+                    {isHistoryDataLoading
+                      ? 'Loading Dr...'
+                      : `${summary.debits.length} Dr (${summary.readyDebits.length} ready)`}
                   </span>
                 </div>
                 <div className="w-9 h-9 rounded-xl bg-rose-500/10 text-rose-400 border border-rose-500/20 flex items-center justify-center">
@@ -1011,10 +1035,12 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
                     Credit Transactions
                   </span>
                   <div className="text-lg font-bold text-slate-100 mt-0.5">
-                    {formatCurrency(summary.creditTotal)}
+                    {isHistoryDataLoading ? '...' : formatCurrency(summary.creditTotal)}
                   </div>
                   <span className="text-[11px] text-slate-400">
-                    {summary.credits.length} Cr ({summary.readyCredits.length} ready)
+                    {isHistoryDataLoading
+                      ? 'Loading Cr...'
+                      : `${summary.credits.length} Cr (${summary.readyCredits.length} ready)`}
                   </span>
                 </div>
                 <div className="w-9 h-9 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center justify-center">
@@ -1034,10 +1060,12 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
                     Requires Review
                   </span>
                   <div className="text-lg font-bold text-slate-100 mt-0.5">
-                    {summary.reviewRequiredCount}
+                    {isHistoryDataLoading ? '...' : summary.reviewRequiredCount}
                   </div>
                   <span className="text-[11px] text-slate-400">
-                    {summary.unclassified.length} unclassified • {summary.duplicates.length} dup
+                    {isHistoryDataLoading
+                      ? 'Checking...'
+                      : `${summary.unclassified.length} unclassified • ${summary.duplicates.length} dup`}
                   </span>
                 </div>
                 <div className="w-9 h-9 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20 flex items-center justify-center">
@@ -1136,6 +1164,34 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
                   Upload a bank statement PDF containing both Withdrawal (Dr) and Deposit (Cr)
                   columns to preview separated Expense and Credit transactions before saving.
                 </p>
+              </div>
+            ) : isHistoryDataLoading ? (
+              <div className="flex-1 flex flex-col items-center justify-center rounded-2xl border border-slate-700/60 bg-slate-900/40 p-8 text-center">
+                <RefreshCw size={24} className="text-purple-400 animate-spin mb-3" />
+                <p className="text-sm font-semibold text-slate-200">
+                  Loading saved transactions for {activeHistoryRecord?.fileName}...
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  Fetching all Debit and Credit pages before building the preview.
+                </p>
+              </div>
+            ) : historyLoadError ? (
+              <div className="flex-1 flex flex-col items-center justify-center rounded-2xl border border-rose-500/30 bg-rose-500/10 p-8 text-center">
+                <AlertCircle size={24} className="text-rose-400 mb-3" />
+                <p className="text-sm font-semibold text-rose-200">
+                  Failed to load saved transactions
+                </p>
+                <p className="text-xs text-rose-300/80 mt-1 max-w-md">{historyLoadError}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeHistoryRecord?.expenseBatchId) void refreshExpenses();
+                    if (activeHistoryRecord?.creditBatchId) void refreshCredits();
+                  }}
+                  className="mt-3 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 border border-rose-500/40 transition-colors"
+                >
+                  Retry Loading
+                </button>
               </div>
             ) : (
               <div className="flex-1 bg-slate-900/50 rounded-2xl border border-slate-700/60 shadow-sm overflow-hidden flex flex-col">

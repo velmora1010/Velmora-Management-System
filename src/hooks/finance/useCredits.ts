@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../../lib/supabase';
 import { SUPABASE_TABLES } from '../../config/supabaseTables';
+import { fetchAllPaginated } from '../../modules/finance/services/supabasePaginationUtils';
 
 export interface FinanceCredit {
   id?: string;
@@ -43,27 +44,34 @@ export const useCredits = () => {
     setError(null);
     try {
       console.log('Loading', SUPABASE_TABLES.creditsRow, '...');
-      let { data: fetchResult, error: fetchError } = await supabase
-        .from(SUPABASE_TABLES.creditsRow)
-        .select('*')
-        .eq('status', 'active')
-        .order('transaction_date', { ascending: false });
-
-      if (fetchError && fetchError.code === '42703') {
-        const retry = await supabase
-          .from(SUPABASE_TABLES.creditsRow)
-          .select('*')
-          .order('transaction_date', { ascending: false });
-        fetchResult = retry.data;
-        fetchError = retry.error;
+      let fetchResult: any[] = [];
+      try {
+        fetchResult = await fetchAllPaginated((from, to) =>
+          supabase
+            .from(SUPABASE_TABLES.creditsRow)
+            .select('*')
+            .eq('status', 'active')
+            .order('transaction_date', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to)
+        );
+      } catch (fetchErr: any) {
+        if (fetchErr?.code === '42703') {
+          fetchResult = await fetchAllPaginated((from, to) =>
+            supabase
+              .from(SUPABASE_TABLES.creditsRow)
+              .select('*')
+              .order('transaction_date', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to)
+          );
+        } else {
+          console.error('credits_row fetch error:', fetchErr?.message);
+          throw fetchErr;
+        }
       }
 
-      if (fetchError) {
-        console.error('credits_row fetch error:', fetchError.message);
-        throw fetchError;
-      }
-
-      const activeCredits = (fetchResult || []).filter(e => e.status !== 'archived');
+      const activeCredits = fetchResult.filter(e => e.status !== 'archived');
       setCredits(activeCredits);
     } catch (e: unknown) {
       console.error('Failed to load credits:', e);
