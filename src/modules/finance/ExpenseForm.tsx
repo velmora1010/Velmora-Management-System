@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { X, Receipt, AlertCircle, Plus, RotateCcw, RefreshCw, Lock, AlertTriangle } from 'lucide-react';
 import { useExpenses, type FinanceExpense } from '../../hooks/finance/useExpenses';
 import { useRBAC } from '../../hooks/useRBAC';
@@ -12,6 +12,10 @@ import {
   sanitizeCategoryPathForRpc,
   isValidRowVersion
 } from './services/expenseCategoryPathUtils';
+import {
+  applyRefreshLatestOutcome,
+  runWithSubmitLock
+} from './services/expenseVersionController';
 
 interface ExpenseFormProps {
   expense: FinanceExpense | null;
@@ -35,6 +39,7 @@ export const ExpenseForm = ({ expense, onClose, onSuccess, isInline, formId = "e
   const isReadOnlyEdit = isEditMode && !isExactAdmin;
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [staleVersionWarning, setStaleVersionWarning] = useState<string | null>(null);
@@ -145,32 +150,28 @@ export const ExpenseForm = ({ expense, onClose, onSuccess, isInline, formId = "e
     setError(null);
     try {
       const res = await refreshExpenseById(String(expense.id));
-      if (!res.success || !res.data) {
-        setError(res.error || 'Failed to refresh expense from database.');
-        return;
-      }
+      const { nextState } = applyRefreshLatestOutcome(
+        {
+          expectedRowVersion,
+          formData,
+          categoryPaths,
+          pathLoadError,
+          staleVersionWarning,
+          error,
+        },
+        res,
+        syncPathsFromServer
+      );
 
-      if (isValidRowVersion(res.data.row_version)) {
-        setExpectedRowVersion(res.data.row_version);
-      }
-      setStaleVersionWarning(null);
-
-      if (!res.pathLoadError) {
-        setPathLoadError(false);
-        if (syncPathsFromServer) {
-          const resolved = resolveExpenseCategoryPaths(res.data);
-          if (resolved.paths.length > 0) {
-            setCategoryPaths(resolved.paths);
-          }
-        }
-      } else {
-        setPathLoadError(true);
-        setError('Category paths could not be loaded. Please try refreshing again.');
-      }
+      setExpectedRowVersion(nextState.expectedRowVersion);
+      setCategoryPaths(nextState.categoryPaths);
+      setPathLoadError(nextState.pathLoadError);
+      setStaleVersionWarning(nextState.staleVersionWarning);
+      setError(nextState.error);
     } finally {
       setIsRefreshing(false);
     }
-  }, [expense?.id, refreshExpenseById]);
+  }, [expense?.id, refreshExpenseById, expectedRowVersion, formData, categoryPaths, pathLoadError, staleVersionWarning, error]);
 
   const buildExpenseUpdates = (): Record<string, unknown> => {
     const updates: Record<string, unknown> = {
@@ -220,9 +221,8 @@ export const ExpenseForm = ({ expense, onClose, onSuccess, isInline, formId = "e
 
     setError(null);
     setStaleVersionWarning(null);
-    setIsSubmitting(true);
 
-    try {
+    await runWithSubmitLock(isSubmittingRef, setIsSubmitting, async () => {
       const res = await resetExpenseToUncategorized({
         expenseId: String(expense.id),
         expectedRowVersion,
@@ -243,13 +243,12 @@ export const ExpenseForm = ({ expense, onClose, onSuccess, isInline, formId = "e
         setExpectedRowVersion(res.data.row_version);
       }
       onSuccess();
-    } finally {
-      setIsSubmitting(false);
-    }
+    });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
 
     if (isEditMode && !isExactAdmin) {
       setError('Only enabled Admin users can modify categorized expenses.');
@@ -286,54 +285,53 @@ export const ExpenseForm = ({ expense, onClose, onSuccess, isInline, formId = "e
       return;
     }
 
-    setIsSubmitting(true);
     setError(null);
     setStaleVersionWarning(null);
 
-    try {
-      if (isEditMode && expense?.id) {
-        const res = await saveExpenseWithCategories({
-          expenseId: String(expense.id),
-          expectedRowVersion,
-          expenseUpdates: buildExpenseUpdates(),
-          categoryPaths: categoryPaths.map(sanitizeCategoryPathForRpc)
-        });
-        if (!res.success) {
-          if (res.isStaleVersion) {
-            setStaleVersionWarning(
-              res.error || 'This expense was updated elsewhere. Refresh version and retry without losing your edits.'
-            );
+    await runWithSubmitLock(isSubmittingRef, setIsSubmitting, async () => {
+      try {
+        if (isEditMode && expense?.id) {
+          const res = await saveExpenseWithCategories({
+            expenseId: String(expense.id),
+            expectedRowVersion,
+            expenseUpdates: buildExpenseUpdates(),
+            categoryPaths: categoryPaths.map(sanitizeCategoryPathForRpc)
+          });
+          if (!res.success) {
+            if (res.isStaleVersion) {
+              setStaleVersionWarning(
+                res.error || 'This expense was updated elsewhere. Refresh version and retry without losing your edits.'
+              );
+            }
+            setError(res.error || 'Failed to save expense');
+            return;
           }
-          setError(res.error || 'Failed to save expense');
-          return;
+          if (res.data && isValidRowVersion(res.data.row_version)) {
+            setExpectedRowVersion(res.data.row_version);
+          }
+        } else {
+          // Keep new expense creation workflow unchanged
+          const primaryPath = sanitizeCategoryPathForRpc(categoryPaths[0]);
+          const payload = {
+            ...formData,
+            main_category: primaryPath.main_category,
+            sub_category1: primaryPath.sub_category1,
+            sub_category2: primaryPath.sub_category2 || '',
+            sub_category3: primaryPath.sub_category3 || '',
+            sub_category3_values: primaryPath.sub_category3_values,
+          };
+          const res = await addExpense(payload as FinanceExpense);
+          if (!res.success) throw new Error(res.error);
         }
-        if (res.data && isValidRowVersion(res.data.row_version)) {
-          setExpectedRowVersion(res.data.row_version);
+        onSuccess();
+      } catch (err: unknown) {
+        if (err instanceof Error) {
+          setError(err.message);
+        } else {
+          setError('Failed to save expense');
         }
-      } else {
-        // Keep new expense creation workflow unchanged
-        const primaryPath = sanitizeCategoryPathForRpc(categoryPaths[0]);
-        const payload = {
-          ...formData,
-          main_category: primaryPath.main_category,
-          sub_category1: primaryPath.sub_category1,
-          sub_category2: primaryPath.sub_category2 || '',
-          sub_category3: primaryPath.sub_category3 || '',
-          sub_category3_values: primaryPath.sub_category3_values,
-        };
-        const res = await addExpense(payload as FinanceExpense);
-        if (!res.success) throw new Error(res.error);
       }
-      onSuccess();
-    } catch (err: unknown) {
-      if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError('Failed to save expense');
-      }
-    } finally {
-      setIsSubmitting(false);
-    }
+    });
   };
 
   const inputClasses = "w-full h-[42px] bg-slate-900/80 border border-slate-700/80 text-slate-100 text-sm rounded-xl px-3.5 py-2 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500/40 placeholder:text-slate-500 transition-all disabled:opacity-40 disabled:cursor-not-allowed";

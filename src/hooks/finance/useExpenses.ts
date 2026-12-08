@@ -5,7 +5,6 @@ import { logActivity } from '../../services/activityService';
 import {
   attachCategoryPathsToExpenses,
   hasDuplicateCategoryPaths,
-  isStaleRowVersionError,
   isValidRowVersion,
   normalizePathLevel5Values,
   sanitizeCategoryPathForRpc,
@@ -16,6 +15,9 @@ import {
   fetchAllPaginated,
   fetchInChunks,
 } from '../../modules/finance/services/supabasePaginationUtils';
+import {
+  handleStaleVersionRpcOutcome,
+} from '../../modules/finance/services/expenseVersionController';
 
 export interface ExpenseInsertFailure {
   sequence?: number;
@@ -833,15 +835,12 @@ export const useExpenses = () => {
       });
 
       if (rpcError) {
-        if (isStaleRowVersionError(rpcError)) {
-          await refreshExpenseById(expenseId);
-          return {
-            success: false,
-            isStaleVersion: true,
-            error: 'This expense was updated by another user. Latest data has been loaded — please review and retry.',
-          };
-        }
-        throw rpcError;
+        const staleOutcome = await handleStaleVersionRpcOutcome({
+          rpcError,
+          expenseId,
+          refreshExpenseById,
+        });
+        if (staleOutcome) return staleOutcome;
       }
 
       const payload = data as {
@@ -907,15 +906,12 @@ export const useExpenses = () => {
       });
 
       if (rpcError) {
-        if (isStaleRowVersionError(rpcError)) {
-          await refreshExpenseById(expenseId);
-          return {
-            success: false,
-            isStaleVersion: true,
-            error: 'This expense was updated by another user. Latest data has been loaded — please review and retry.',
-          };
-        }
-        throw rpcError;
+        const staleOutcome = await handleStaleVersionRpcOutcome({
+          rpcError,
+          expenseId,
+          refreshExpenseById,
+        });
+        if (staleOutcome) return staleOutcome;
       }
 
       const payload = data as {

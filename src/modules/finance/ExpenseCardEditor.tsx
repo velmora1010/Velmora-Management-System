@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, RotateCcw, RefreshCw, Lock, AlertTriangle } from 'lucide-react';
 import { useExpenses, type FinanceExpense } from '../../hooks/finance/useExpenses';
 import { useRBAC } from '../../hooks/useRBAC';
@@ -12,6 +12,10 @@ import {
   sanitizeCategoryPathForRpc,
   isValidRowVersion
 } from './services/expenseCategoryPathUtils';
+import {
+  applyRefreshLatestOutcome,
+  runWithSubmitLock
+} from './services/expenseVersionController';
 import { ExpenseRuleEngine, type ExpenseRule } from '../../utils/rules/ExpenseRuleEngine';
 import {
   reevaluateHistoricalExpenses,
@@ -26,6 +30,7 @@ interface ExpenseCardEditorProps {
   onClose: () => void;
   onSuccess: () => void;
   onRuleSavedAndReevaluated?: () => void | Promise<void>;
+  onSubmittingChange?: (submitting: boolean) => void;
 }
 
 const suggestKeyword = (notes: string | null | undefined): string => {
@@ -52,7 +57,8 @@ export const ExpenseCardEditor = ({
   formId,
   onClose,
   onSuccess,
-  onRuleSavedAndReevaluated
+  onRuleSavedAndReevaluated,
+  onSubmittingChange
 }: ExpenseCardEditorProps) => {
   const {
     saveExpenseWithCategories,
@@ -66,6 +72,14 @@ export const ExpenseCardEditor = ({
   const [error, setError] = useState<string | null>(null);
   const [staleVersionWarning, setStaleVersionWarning] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const setSubmittingState = useCallback(
+    (val: boolean) => {
+      setIsSubmitting(val);
+      onSubmittingChange?.(val);
+    },
+    [onSubmittingChange]
+  );
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [vendors, setVendors] = useState<string[]>([]);
   const [saveAsRule, setSaveAsRule] = useState(false);
@@ -174,33 +188,32 @@ export const ExpenseCardEditor = ({
     setError(null);
     try {
       const res = await refreshExpenseById(String(expense.id));
-      if (!res.success || !res.data) {
-        setError(res.error || 'Failed to refresh expense from database.');
-        return;
-      }
+      const { nextState, refreshedOk } = applyRefreshLatestOutcome(
+        {
+          expectedRowVersion,
+          formData,
+          categoryPaths,
+          pathLoadError,
+          staleVersionWarning,
+          error,
+        },
+        res,
+        syncPathsFromServer
+      );
 
-      if (isValidRowVersion(res.data.row_version)) {
-        setExpectedRowVersion(res.data.row_version);
-      }
-      setStaleVersionWarning(null);
+      setExpectedRowVersion(nextState.expectedRowVersion);
+      setCategoryPaths(nextState.categoryPaths);
+      setPathLoadError(nextState.pathLoadError);
+      setStaleVersionWarning(nextState.staleVersionWarning);
+      setError(nextState.error);
 
-      if (!res.pathLoadError) {
-        setPathLoadError(false);
-        if (syncPathsFromServer) {
-          const resolved = resolveExpenseCategoryPaths(res.data);
-          if (resolved.paths.length > 0) {
-            setCategoryPaths(resolved.paths);
-          }
-        }
+      if (refreshedOk) {
         toast.success('Expense version refreshed. You can retry saving now.');
-      } else {
-        setPathLoadError(true);
-        setError('Category paths could not be loaded. Please try refreshing again.');
       }
     } finally {
       setIsRefreshing(false);
     }
-  }, [expense.id, refreshExpenseById]);
+  }, [expense.id, refreshExpenseById, expectedRowVersion, formData, categoryPaths, pathLoadError, staleVersionWarning, error]);
 
   const buildExpenseUpdates = (): Record<string, unknown> => {
     const updates: Record<string, unknown> = {
@@ -250,9 +263,8 @@ export const ExpenseCardEditor = ({
 
     setError(null);
     setStaleVersionWarning(null);
-    setIsSubmitting(true);
 
-    try {
+    await runWithSubmitLock(isSubmittingRef, setSubmittingState, async () => {
       const res = await resetExpenseToUncategorized({
         expenseId: String(expense.id),
         expectedRowVersion,
@@ -274,13 +286,12 @@ export const ExpenseCardEditor = ({
       }
       toast.success('Expense reset to uncategorized.');
       onSuccess();
-    } finally {
-      setIsSubmitting(false);
-    }
+    });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
 
     if (!isExactAdmin) {
       setError('Only enabled Admin users can modify categorized expenses.');
@@ -330,125 +341,124 @@ export const ExpenseCardEditor = ({
     setError(null);
     setStaleVersionWarning(null);
     setExistingRulePrompt(null);
-    setIsSubmitting(true);
 
     const sanitizedPaths = categoryPaths.map(sanitizeCategoryPathForRpc);
 
-    try {
-      const res = await saveExpenseWithCategories({
-        expenseId: String(expense.id),
-        expectedRowVersion,
-        expenseUpdates: buildExpenseUpdates(),
-        categoryPaths: sanitizedPaths
-      });
+    await runWithSubmitLock(isSubmittingRef, setSubmittingState, async () => {
+      try {
+        const res = await saveExpenseWithCategories({
+          expenseId: String(expense.id),
+          expectedRowVersion,
+          expenseUpdates: buildExpenseUpdates(),
+          categoryPaths: sanitizedPaths
+        });
 
-      if (!res.success) {
-        if (res.isStaleVersion) {
-          setStaleVersionWarning(
-            res.error || 'This expense was updated by another session. Click Refresh Version and retry without losing your edits.'
-          );
+        if (!res.success) {
+          if (res.isStaleVersion) {
+            setStaleVersionWarning(
+              res.error || 'This expense was updated by another session. Click Refresh Version and retry without losing your edits.'
+            );
+          }
+          setError(res.error || 'Failed to update expense');
+          return;
         }
-        setError(res.error || 'Failed to update expense');
-        return;
-      }
 
-      if (res.data && isValidRowVersion(res.data.row_version)) {
-        setExpectedRowVersion(res.data.row_version);
-      }
+        if (res.data && isValidRowVersion(res.data.row_version)) {
+          setExpectedRowVersion(res.data.row_version);
+        }
 
-      if (saveAsRule && sanitizedPaths.length > 0) {
-        const tokens = ExpenseRuleEngine.parseRuleKeywords(ruleKeyword);
-        const signature = ExpenseRuleEngine.getKeywordSignature(tokens);
-        const canonicalKeyword = tokens.join('/');
+        if (saveAsRule && sanitizedPaths.length > 0) {
+          const tokens = ExpenseRuleEngine.parseRuleKeywords(ruleKeyword);
+          const signature = ExpenseRuleEngine.getKeywordSignature(tokens);
+          const canonicalKeyword = tokens.join('/');
 
-        const { data: existingRules, error: fetchErr } = await supabase
-          .from('expense_rules')
-          .select('*')
-          .eq('keyword_signature', signature);
+          const { data: existingRules, error: fetchErr } = await supabase
+            .from('expense_rules')
+            .select('*')
+            .eq('keyword_signature', signature);
 
-        if (fetchErr) {
-          toast.error('Expense updated, but rule creation failed (Database Error).');
-        } else if (existingRules && existingRules.length > 0) {
-          const existing = existingRules[0] as ExpenseRule;
-          const { data: existingPathRows, error: existingPathErr } = await supabase
-            .from('expense_rule_category_paths')
-            .select('id, main_category, sub_category1, sub_category2, sub_category3, sub_category3_values, sort_order')
-            .eq('rule_id', existing.id)
-            .order('sort_order', { ascending: true });
+          if (fetchErr) {
+            toast.error('Expense updated, but rule creation failed (Database Error).');
+          } else if (existingRules && existingRules.length > 0) {
+            const existing = existingRules[0] as ExpenseRule;
+            const { data: existingPathRows, error: existingPathErr } = await supabase
+              .from('expense_rule_category_paths')
+              .select('id, main_category, sub_category1, sub_category2, sub_category3, sub_category3_values, sort_order')
+              .eq('rule_id', existing.id)
+              .order('sort_order', { ascending: true });
 
-          const existingWithPaths: ExpenseRule = {
-            ...existing,
-            category_paths: !existingPathErr && Array.isArray(existingPathRows)
-              ? (existingPathRows as ExpenseCategoryPath[])
-              : undefined,
-          };
+            const existingWithPaths: ExpenseRule = {
+              ...existing,
+              category_paths: !existingPathErr && Array.isArray(existingPathRows)
+                ? (existingPathRows as ExpenseCategoryPath[])
+                : undefined,
+            };
 
-          const existingPathsSig = ExpenseRuleEngine.getRulePathsSignature(
-            ExpenseRuleEngine.getEffectiveRulePaths(existingWithPaths)
-          );
-          const newPathsSig = ExpenseRuleEngine.getRulePathsSignature(sanitizedPaths);
-          const isSameMapping =
-            existingPathsSig === newPathsSig &&
-            (existing.vendor || '') === (formData.vendor || '');
+            const existingPathsSig = ExpenseRuleEngine.getRulePathsSignature(
+              ExpenseRuleEngine.getEffectiveRulePaths(existingWithPaths)
+            );
+            const newPathsSig = ExpenseRuleEngine.getRulePathsSignature(sanitizedPaths);
+            const isSameMapping =
+              existingPathsSig === newPathsSig &&
+              (existing.vendor || '') === (formData.vendor || '');
 
-          if (isSameMapping) {
-            await runHistoricalReevaluationWithToast({
-              source: 'reused',
-              excludeExpenseId: expense.id,
-              reevaluate: reevaluateHistoricalExpenses,
-              onRuleSavedAndReevaluated,
-              toast,
-            });
+            if (isSameMapping) {
+              await runHistoricalReevaluationWithToast({
+                source: 'reused',
+                excludeExpenseId: expense.id,
+                reevaluate: reevaluateHistoricalExpenses,
+                onRuleSavedAndReevaluated,
+                toast,
+              });
+            } else {
+              setExistingRulePrompt({
+                ruleId: existing.id,
+                keyword: canonicalKeyword,
+                paths: sanitizedPaths,
+              });
+              toast.error('Expense updated, but automation rule was NOT created because this keyword combination already has a different mapping.');
+              return;
+            }
           } else {
-            setExistingRulePrompt({
-              ruleId: existing.id,
-              keyword: canonicalKeyword,
-              paths: sanitizedPaths,
+            const { error: rpcErr } = await supabase.rpc('save_expense_rule_with_paths', {
+              p_keyword: canonicalKeyword,
+              p_category_paths: sanitizedPaths,
+              p_vendor: formData.vendor || null,
+              p_payment_mode: formData.payment_mode || null,
+              p_gst_status: formData.gst_status || null,
+              p_purchased_by: formData.purchased_by || null,
+              p_approved_by: formData.approved_by || null,
+              p_notes: formData.notes || null,
+              p_priority: 50,
+              p_rule_id: null,
+              p_update_existing: false,
             });
-            toast.error('Expense updated, but automation rule was NOT created because this keyword combination already has a different mapping.');
-            return;
+
+            if (rpcErr) {
+              toast.error(`Expense updated, but rule creation failed: ${rpcErr.message}`);
+            } else {
+              await runHistoricalReevaluationWithToast({
+                source: 'new',
+                excludeExpenseId: expense.id,
+                reevaluate: reevaluateHistoricalExpenses,
+                onRuleSavedAndReevaluated,
+                toast,
+              });
+            }
           }
         } else {
-          const { error: rpcErr } = await supabase.rpc('save_expense_rule_with_paths', {
-            p_keyword: canonicalKeyword,
-            p_category_paths: sanitizedPaths,
-            p_vendor: formData.vendor || null,
-            p_payment_mode: formData.payment_mode || null,
-            p_gst_status: formData.gst_status || null,
-            p_purchased_by: formData.purchased_by || null,
-            p_approved_by: formData.approved_by || null,
-            p_notes: formData.notes || null,
-            p_priority: 50,
-            p_rule_id: null,
-            p_update_existing: false,
-          });
-
-          if (rpcErr) {
-            toast.error(`Expense updated, but rule creation failed: ${rpcErr.message}`);
-          } else {
-            await runHistoricalReevaluationWithToast({
-              source: 'new',
-              excludeExpenseId: expense.id,
-              reevaluate: reevaluateHistoricalExpenses,
-              onRuleSavedAndReevaluated,
-              toast,
-            });
-          }
+          toast.success('Expense updated successfully.');
         }
-      } else {
-        toast.success('Expense updated successfully.');
-      }
 
-      onSuccess();
-    } catch (err: unknown) {
-      if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError('Failed to update expense');
+        onSuccess();
+      } catch (err: unknown) {
+        if (err instanceof Error) {
+          setError(err.message);
+        } else {
+          setError('Failed to update expense');
+        }
       }
-    } finally {
-      setIsSubmitting(false);
-    }
+    });
   };
 
 
