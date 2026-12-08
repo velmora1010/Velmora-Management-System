@@ -48,6 +48,7 @@ export const FinanceExpense = () => {
   // Modal state
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [expenseToDelete, setExpenseToDelete] = useState<string | null>(null);
   const [selectedDeptFilter, setSelectedDeptFilter] = useState<string>('all');
   const [selectedSectionFilter, setSelectedSectionFilter] = useState<string>('all');
@@ -569,15 +570,28 @@ export const FinanceExpense = () => {
                           onEdit={() => handleEdit(expense)}
                           onDelete={() => expense.id && handleDelete(expense.id)}
                           isEditing={editingId === expense.id}
+                          isSubmitting={submittingId === expense.id}
                           formId={`edit-expense-${expense.id}`}
-                          onCancelEdit={() => setEditingId(null)}
+                          onCancelEdit={() => {
+                            setSubmittingId(null);
+                            setEditingId(null);
+                          }}
                           renderEditForm={() => (
                             <ExpenseCardEditor
                               expense={expense}
                               formId={`edit-expense-${expense.id}`}
-                              onClose={() => setEditingId(null)}
-                              onSuccess={() => setEditingId(null)}
+                              onClose={() => {
+                                setSubmittingId(null);
+                                setEditingId(null);
+                              }}
+                              onSuccess={() => {
+                                setSubmittingId(null);
+                                setEditingId(null);
+                              }}
                               onRuleSavedAndReevaluated={refreshExpenses}
+                              onSubmittingChange={(sub) =>
+                                setSubmittingId(sub ? (expense.id ?? null) : null)
+                              }
                             />
                           )}
                         />

@@ -35,6 +35,7 @@ interface ExpenseCardProps {
   onEdit: () => void;
   onDelete: () => void;
   isEditing?: boolean;
+  isSubmitting?: boolean;
   onCancelEdit?: () => void;
   renderEditForm?: () => React.ReactNode;
   formId?: string;
@@ -45,6 +46,7 @@ export const ExpenseCard: React.FC<ExpenseCardProps> = ({
   onEdit,
   onDelete,
   isEditing = false,
+  isSubmitting = false,
   onCancelEdit,
   renderEditForm,
   formId
@@ -148,16 +150,18 @@ export const ExpenseCard: React.FC<ExpenseCardProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                disabled={isSubmitting}
                 onClick={(e) => {
                   e.preventDefault();
+                  if (isSubmitting) return;
                   if (formId) {
                     const form = document.getElementById(formId) as HTMLFormElement | null;
                     if (form) form.requestSubmit();
                   }
                 }}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-500 text-white shadow-sm shadow-purple-600/20 transition-colors"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-500 text-white shadow-sm shadow-purple-600/20 transition-colors disabled:opacity-50 disabled:pointer-events-none"
               >
-                Save
+                {isSubmitting ? 'Saving...' : 'Save'}
               </button>
               <button
                 type="button"
