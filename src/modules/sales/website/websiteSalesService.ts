@@ -71,6 +71,14 @@ export class WebsiteSalesService {
     this.isMigrated = true;
 
     try {
+      // Fast-path: skip Supabase HEAD count check when all three legacy localStorage keys are empty
+      if (typeof localStorage === 'undefined') return;
+      const localBatchesStr = localStorage.getItem(UPLOADS_KEY);
+      const localRawStr = localStorage.getItem(RAW_ROWS_KEY);
+      const localOrdersStr = localStorage.getItem(ORDERS_KEY);
+
+      if (!localBatchesStr && !localRawStr && !localOrdersStr) return;
+
       // Check if sales_orders already has data in Supabase
       const { count, error } = await supabase
         .from('sales_orders')
@@ -84,13 +92,6 @@ export class WebsiteSalesService {
         localStorage.removeItem(ORDERS_KEY);
         return;
       }
-
-      // Check if localStorage has historical Website Sales data to migrate
-      const localBatchesStr = localStorage.getItem(UPLOADS_KEY);
-      const localRawStr = localStorage.getItem(RAW_ROWS_KEY);
-      const localOrdersStr = localStorage.getItem(ORDERS_KEY);
-
-      if (!localBatchesStr && !localOrdersStr) return;
 
       const localBatches: WebsiteUploadBatch[] = localBatchesStr ? JSON.parse(localBatchesStr) : [];
       const localRaw: WebsiteRawOrderRow[] = localRawStr ? JSON.parse(localRawStr) : [];
