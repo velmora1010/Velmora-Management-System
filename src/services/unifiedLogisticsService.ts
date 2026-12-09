@@ -17,6 +17,16 @@ import {
   getCustomerOrderIdentifierVariants,
   areCustomerOrdersMatching
 } from '../utils/orderIdUtils';
+import {
+  SALES_ORDERS_SYNC_INTERVAL_MS,
+  createSyncOwnerId,
+  fetchAllKeysetById,
+  releaseCrossTabSyncLock,
+  renewCrossTabSyncLock,
+  shouldSkipAutoSyncDueToCooldown,
+  tryAcquireCrossTabSyncLock,
+  writePersistedLastSyncTimestamp
+} from './logisticsSyncCoordinator';
 
 /**
  * Normalizes phone numbers to standard 10-digit Indian mobile format or clean digit string.
@@ -1300,7 +1310,17 @@ export const syncSalesUploadToLogistics = async (
 let isSyncInProgress = false;
 let syncPromise: Promise<SalesLogisticsSyncResult> | null = null;
 let lastSyncTimestamp = 0;
-const MIN_SYNC_INTERVAL_MS = 60 * 1000; // 60s minimum interval between automatic syncs
+const MIN_SYNC_INTERVAL_MS = SALES_ORDERS_SYNC_INTERVAL_MS;
+
+const createEmptySyncResult = (): SalesLogisticsSyncResult => ({
+  insertedCount: 0,
+  updatedCount: 0,
+  activeCount: 0,
+  fulfilledCount: 0,
+  pendingCount: 0,
+  preservedWorkflowCount: 0,
+  skippedDeletedCount: 0
+});
 
 export const syncSalesOrdersFromSupabase = async (options?: { force?: boolean }): Promise<SalesLogisticsSyncResult> => {
   const force = options?.force ?? false;
@@ -1311,59 +1331,65 @@ export const syncSalesOrdersFromSupabase = async (options?: { force?: boolean })
     return syncPromise;
   }
 
-  // Cooldown check unless explicitly forced by user refresh
-  if (!force && lastSyncTimestamp > 0 && now - lastSyncTimestamp < MIN_SYNC_INTERVAL_MS) {
-    return {
-      insertedCount: 0,
-      updatedCount: 0,
-      activeCount: 0,
-      fulfilledCount: 0,
-      pendingCount: 0,
-      preservedWorkflowCount: 0,
-      skippedDeletedCount: 0
-    };
+  // Persistent 5-minute cooldown check unless explicitly forced by user refresh
+  if (
+    shouldSkipAutoSyncDueToCooldown({
+      force,
+      now,
+      inMemoryLastSync: lastSyncTimestamp,
+      minIntervalMs: MIN_SYNC_INTERVAL_MS
+    })
+  ) {
+    return createEmptySyncResult();
+  }
+
+  // Cross-tab lock coordination via localStorage
+  const ownerId = createSyncOwnerId('logistics_sync');
+  const lockResult = tryAcquireCrossTabSyncLock({ ownerId, force, now });
+  if (!lockResult.acquired) {
+    return createEmptySyncResult();
   }
 
   isSyncInProgress = true;
   syncPromise = (async () => {
     try {
-      let allSalesOrders: any[] = [];
-    let page = 0;
-    const pageSize = 1000;
-    let hasMore = true;
+      const allSalesOrders = await fetchAllKeysetById<any>(async (lastId, limit) => {
+        let query = supabase
+          .from('sales_orders')
+          .select('id, order_id, order_date, customer_name, phone, state, city, pincode, order_total, payment_mode, order_status, dispatch_status, dispatch_date, extra_data')
+          .eq('channel', 'WEBSITE')
+          .order('id', { ascending: true })
+          .limit(limit);
 
-    while (hasMore) {
-      const { data, error } = await supabase
-        .from('sales_orders')
-        .select('id, order_id, order_date, customer_name, phone, state, city, pincode, order_total, payment_mode, order_status, dispatch_status, dispatch_date, extra_data')
-        .eq('channel', 'WEBSITE')
-        .range(page * pageSize, (page + 1) * pageSize - 1);
+        if (lastId) {
+          query = query.gt('id', lastId);
+        }
 
-      if (error || !data || data.length === 0) break;
-      allSalesOrders = allSalesOrders.concat(data);
-      if (data.length < pageSize) hasMore = false;
-      else page++;
-    }
+        const { data, error } = await query;
+        return { data, error };
+      }, 1000);
 
-    // Fetch all customer tracking shipments from Supabase (paginated) excluding soft-deleted records
-    let shipmentsData: any[] = [];
-    let sPage = 0;
-    const sPageSize = 1000;
-    let sHasMore = true;
+      renewCrossTabSyncLock({ ownerId });
 
-    while (sHasMore) {
-      const { data: sData, error: sErr } = await supabase
-        .from('customer_tracking_shipments')
-        .select('order_id, display_order_id, status, raw_status, remarks, last_location, tracking_date_time, address, awb_number, courier, dispatch_date, estimated_delivery_date, delivered_date')
-        .neq('status', 'Order Deleted')
-        .neq('raw_status', 'DELETED')
-        .range(sPage * sPageSize, (sPage + 1) * sPageSize - 1);
+      // Fetch all customer tracking shipments from Supabase (keyset paginated) excluding soft-deleted records
+      const shipmentsData = await fetchAllKeysetById<any>(async (lastId, limit) => {
+        let query = supabase
+          .from('customer_tracking_shipments')
+          .select('id, order_id, display_order_id, status, raw_status, remarks, last_location, tracking_date_time, address, awb_number, courier, dispatch_date, estimated_delivery_date, delivered_date')
+          .neq('status', 'Order Deleted')
+          .neq('raw_status', 'DELETED')
+          .order('id', { ascending: true })
+          .limit(limit);
 
-      if (sErr || !sData || sData.length === 0) break;
-      shipmentsData = shipmentsData.concat(sData);
-      if (sData.length < sPageSize) sHasMore = false;
-      else sPage++;
-    }
+        if (lastId) {
+          query = query.gt('id', lastId);
+        }
+
+        const { data, error } = await query;
+        return { data, error };
+      }, 1000);
+
+      renewCrossTabSyncLock({ ownerId });
 
     // Separate active canonical orders from deleted/tombstoned orders
     const activeSalesOrders = allSalesOrders.filter(so => 
@@ -1648,22 +1674,17 @@ export const syncSalesOrdersFromSupabase = async (options?: { force?: boolean })
 
     const syncRes = await syncSalesUploadToLogistics(transformed);
     await healLogisticsTrackingStatuses();
+    const completedAt = Date.now();
+    lastSyncTimestamp = completedAt;
+    writePersistedLastSyncTimestamp(completedAt);
     return syncRes;
     } catch (err) {
       console.warn('syncSalesOrdersFromSupabase warning:', err);
-      return {
-        insertedCount: 0,
-        updatedCount: 0,
-        activeCount: 0,
-        fulfilledCount: 0,
-        pendingCount: 0,
-        preservedWorkflowCount: 0,
-        skippedDeletedCount: 0
-      };
+      return createEmptySyncResult();
     } finally {
       isSyncInProgress = false;
       syncPromise = null;
-      lastSyncTimestamp = Date.now();
+      releaseCrossTabSyncLock(ownerId);
     }
   })();
 
