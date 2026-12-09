@@ -19,7 +19,8 @@ export type CanonicalLogisticsStatus =
   | 'RTO In Transit'
   | 'RTO Delivered to Seller'
   | 'Cancelled'
-  | 'Shipment Exception';
+  | 'Shipment Exception'
+  | 'Deleted';
 
 export const ALL_CANONICAL_STATUSES: CanonicalLogisticsStatus[] = [
   'Delivered',
@@ -34,7 +35,8 @@ export const ALL_CANONICAL_STATUSES: CanonicalLogisticsStatus[] = [
   'RTO In Transit',
   'RTO Delivered to Seller',
   'Cancelled',
-  'Shipment Exception'
+  'Shipment Exception',
+  'Deleted'
 ];
 
 export interface StatusMetadata {
@@ -150,53 +152,233 @@ export const STATUS_METADATA_MAP: Record<CanonicalLogisticsStatus, StatusMetadat
     badgeBorder: 'border-pink-600/40',
     badgeText: 'text-pink-400',
     category: 'exception'
+  },
+  'Deleted': {
+    label: 'Deleted',
+    color: '#ef4444', // red
+    badgeBg: 'bg-rose-950/70',
+    badgeBorder: 'border-rose-600/50',
+    badgeText: 'text-rose-400',
+    category: 'cancelled'
   }
 };
 
 /**
- * Universal canonical status classification for all 13 standard statuses.
+ * Robust predicate to determine whether an order is marked as DELETED or trashed across Sales and Logistics.
+ * Genuinely deleted orders carry explicit tombstones or explicit deletion flags.
+ * Orders with verified terminal delivery events are protected from spurious local cache/staging deletion flags.
+ */
+export function isDeletedOrder(order: any): boolean {
+  if (!order) return false;
+  const extra = order.extra_data || {};
+  const orderStatusStr = String(order.order_status || '').toLowerCase().trim();
+  const statusStr = String(order.status || order.shipment_status || extra.delhivery_status_type || '').toLowerCase().trim();
+  const rawStatusStr = String(order.rawStatus || order.raw_status || extra.delhivery_current_status || extra.raw_status || '').toLowerCase().trim();
+  const dispatchStatusStr = String(order.dispatch_status || '').toLowerCase().trim();
+
+  // Authoritative protection: Orders with verified terminal delivery cannot be marked deleted
+  const isDelivered = 
+    statusStr === 'delivered' || 
+    rawStatusStr === 'delivered' || 
+    dispatchStatusStr === 'delivered' ||
+    (order.fulfillment_status || '').toLowerCase() === 'fulfilled' ||
+    (extra.fulfillment_status || '').toLowerCase() === 'fulfilled' ||
+    Boolean(order.delivered_date || order.deliveredDate || extra.delivered_date || order.fulfilled_date || extra.fulfilled_date);
+
+  if (isDelivered) {
+    return false;
+  }
+
+  // Authoritative protection: Orders cancelled in source/Shopify cannot be marked deleted
+  const isCancelled =
+    orderStatusStr === 'cancelled' ||
+    statusStr === 'cancelled' ||
+    rawStatusStr.includes('cancel') ||
+    Boolean(order.cancellation && (order.cancellation.status === 'CANCELLED' || String(order.cancellation.status).toLowerCase() === 'cancelled')) ||
+    Boolean(extra.cancellation && (extra.cancellation.status === 'CANCELLED' || String(extra.cancellation.status).toLowerCase() === 'cancelled')) ||
+    order.cancellationStatus === 'Completed' ||
+    Boolean(order.isCancelled) ||
+    Boolean(extra.cancellation_requested_at || extra.cancelled_at);
+
+  if (isCancelled) {
+    return false;
+  }
+
+  if (orderStatusStr === 'deleted') return true;
+  if (Boolean(order.isDeleted || order.is_deleted || extra.is_deleted || extra.tombstone)) return true;
+
+  // Explicit tracking tombstone
+  if (statusStr === 'order deleted' || rawStatusStr === 'order deleted' || (statusStr === 'deleted' && rawStatusStr === 'deleted')) {
+    return true;
+  }
+
+  // Deletion timestamp on an un-delivered, non-cancelled order
+  if (Boolean(order.deletedAt || order.deleted_at || extra.deleted_at)) {
+    return true;
+  }
+
+  // Explicit deletion in staging Dexie orders (status: 'Deleted' with explicit deletion reason, not just staging trash)
+  const stage = String(order.stage || order.workflowStage || '').toLowerCase().trim();
+  if (stage === 'trash' && statusStr === 'deleted' && (order.trashReason?.toLowerCase().includes('delete') || order.remarks?.toLowerCase().includes('delete'))) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Universal canonical status classification for all standard statuses.
  * Guarantees zero duplicate counting and deterministic stage assignment.
  */
 export function getCanonicalStatus(order: any): CanonicalLogisticsStatus {
   const extra = order.extra_data || {};
-  const statusStr = (order.status || order.shipment_status || order.order_status || extra.delhivery_status_type || '').toLowerCase().trim();
+  const statusStr = (order.status || order.shipment_status || order.order_status || order.dispatch_status || order.fulfillment_status || extra.delhivery_status_type || '').toLowerCase().trim();
   const rawStatusStr = (order.rawStatus || order.raw_status || extra.delhivery_current_status || extra.raw_status || '').toLowerCase().trim();
   const eventStr = (order.lastEvent || extra.delhivery_remarks || '').toLowerCase().trim();
   const remarksStr = (order.remarks || extra.delhivery_remarks || '').toLowerCase().trim();
   const finStr = (order.financialStatus || order.financial_status || extra.financial_status || '').toLowerCase().trim();
   const todayStr = formatLocalYMD(new Date());
 
-  // 1. Cancelled
-  if (
+  // === TIER 1: BOT Verified Tracking Events Precedence ===
+  const stTrack = extra.st_courier_tracking || {};
+  const botEvents: Array<{ activity?: string; location?: string; timestamp?: string }> = Array.isArray(stTrack.events) ? stTrack.events : [];
+  let botHasRtoEvent = false;
+  let botHasTerminalDelivery = false;
+
+  if (botEvents.length > 0) {
+    for (let i = 0; i < botEvents.length; i++) {
+      const act = (botEvents[i]?.activity || '').toLowerCase().trim();
+      if (
+        act.includes('rto') ||
+        act.includes('return to origin') ||
+        act.includes('return to orgin') ||
+        act.includes('returntoorigin') ||
+        act.includes('returntoorgin') ||
+        act.includes('returned to seller') ||
+        act.includes('party refused') ||
+        act.includes('address not found') ||
+        act.includes('no service')
+      ) {
+        botHasRtoEvent = true;
+      }
+      // If the latest event (index 0) is explicitly Delivered, it confirms physical delivery
+      if (i === 0 && (act === 'delivered' || act.includes('delivered to consignee'))) {
+        botHasTerminalDelivery = true;
+      }
+    }
+  }
+
+  const botStatusStr = String(stTrack.status || '').toLowerCase().trim();
+  if (botStatusStr === 'rto' || botStatusStr.includes('rto')) {
+    botHasRtoEvent = true;
+  }
+  if (botStatusStr === 'delivered') {
+    botHasTerminalDelivery = true;
+  }
+
+  // === TIER 2: Carrier File Current Status / Current stauts Precedence ===
+  const currentStatusStr = String(
+    extra.current_status ||
+    extra['Current Status'] ||
+    extra['Current stauts'] ||
+    extra.st_current_status ||
+    order.current_status ||
+    order.currentStatus ||
+    rawStatusStr ||
+    ''
+  ).toLowerCase().trim();
+
+  const isCurrentStatusRto =
+    currentStatusStr.includes('return to origin') ||
+    currentStatusStr.includes('return to orgin') ||
+    currentStatusStr.includes('returntoorigin') ||
+    currentStatusStr.includes('returntoorgin') ||
+    currentStatusStr === 'rto' ||
+    currentStatusStr.startsWith('rto ') ||
+    currentStatusStr.includes(' rto ') ||
+    currentStatusStr.endsWith(' rto') ||
+    currentStatusStr.includes('returned to origin') ||
+    currentStatusStr.includes('delivered to seller') ||
+    currentStatusStr.includes('returned to seller');
+
+  const isCurrentStatusCancelled =
+    currentStatusStr === 'cancelled' ||
+    currentStatusStr === 'canceled' ||
+    currentStatusStr.includes('cancel');
+
+  const isCurrentStatusDelivered =
+    currentStatusStr === 'delivered' ||
+    currentStatusStr.includes('delivered to consignee');
+
+  // === TIER 3: Status Type Fallback ===
+  const statusTypeStr = String(
+    extra.status_type ||
+    extra['Status Type'] ||
+    order.status_type ||
+    ''
+  ).toLowerCase().trim();
+
+  // 0. Explicit RTO Detection (Carrier return confirmation takes absolute precedence over stale dispatch flags)
+  // Precedence 1 (BOT RTO without subsequent delivery) or Precedence 2 (Carrier file Current Status confirms RTO)
+  const isExplicitRto =
+    (botHasRtoEvent && !botHasTerminalDelivery) ||
+    isCurrentStatusRto ||
+    statusStr.includes('rto') ||
+    statusStr.includes('return to origin') ||
+    statusStr.includes('return to orgin') ||
+    statusStr.includes('returntoorigin') ||
+    statusStr.includes('returntoorgin') ||
+    statusStr.includes('delivered to seller') ||
+    statusStr.includes('delivered to sender') ||
+    statusStr.includes('returned to origin') ||
+    statusStr.includes('returned to seller') ||
+    rawStatusStr.includes('rto') ||
+    rawStatusStr.includes('return to origin') ||
+    rawStatusStr.includes('return to orgin') ||
+    rawStatusStr.includes('returntoorigin') ||
+    rawStatusStr.includes('returntoorgin') ||
+    rawStatusStr.includes('delivered_seller') ||
+    rawStatusStr.includes('delivered to seller') ||
+    rawStatusStr.includes('delivered to sender') ||
+    rawStatusStr.includes('returned_to_origin') ||
+    rawStatusStr.includes('returned to origin') ||
+    rawStatusStr.includes('returned to seller') ||
+    rawStatusStr.includes('returning to origin') ||
+    rawStatusStr.includes('returning_to_origin') ||
+    eventStr.includes('rto') ||
+    eventStr.includes('return to origin') ||
+    eventStr.includes('return to orgin') ||
+    eventStr.includes('returntoorigin') ||
+    eventStr.includes('returntoorgin') ||
+    eventStr.includes('delivered to seller') ||
+    remarksStr.includes('rto') ||
+    remarksStr.includes('return to origin') ||
+    remarksStr.includes('return to orgin') ||
+    remarksStr.includes('returntoorigin') ||
+    remarksStr.includes('returntoorgin') ||
+    remarksStr.includes('delivered to seller');
+
+  // 1. Cancelled (Commercial source cancellation or carrier file cancellation takes precedence over generic Un Delivered)
+  const isCancelled =
+    isCurrentStatusCancelled ||
     order.order_status === 'CANCELLED' ||
     (order.order_status || '').toLowerCase() === 'cancelled' ||
     statusStr === 'cancelled' || 
-    order.workflowStage === 'trash' || 
+    statusStr === 'canceled' ||
     finStr === 'voided' || 
     rawStatusStr.includes('cancel') ||
-    order.stage === 'trash' ||
-    (order.cancellation && order.cancellation.status === 'CANCELLED') ||
+    Boolean(order.cancellation && (order.cancellation.status === 'CANCELLED' || String(order.cancellation.status).toLowerCase() === 'cancelled')) ||
+    Boolean(extra.cancellation && (extra.cancellation.status === 'CANCELLED' || String(extra.cancellation.status).toLowerCase() === 'cancelled')) ||
     order.cancellationStatus === 'Completed' ||
-    order.isCancelled
-  ) {
+    Boolean(order.isCancelled) ||
+    Boolean(extra.cancellation_requested_at || extra.cancelled_at);
+
+  if (isCancelled && !isExplicitRto) {
     return 'Cancelled';
   }
 
   // 2. RTO (Return to Origin) categories
-  const isRto = 
-    statusStr.includes('rto') || 
-    statusStr.includes('return') || 
-    statusStr.includes('delivered to seller') ||
-    rawStatusStr.includes('rto') || 
-    rawStatusStr.includes('return') ||
-    rawStatusStr.includes('delivered_seller') ||
-    rawStatusStr.includes('delivered to seller') ||
-    eventStr.includes('rto') ||
-    eventStr.includes('return to origin') ||
-    remarksStr.includes('rto') ||
-    remarksStr.includes('return to origin');
-
-  if (isRto) {
+  if (isExplicitRto) {
     if (
       statusStr.includes('delivered to seller') || 
       statusStr.includes('delivered to sender') || 
@@ -217,6 +399,10 @@ export function getCanonicalStatus(order: any): CanonicalLogisticsStatus {
       rawStatusStr.includes('transit') || 
       rawStatusStr.includes('returning_to_origin') ||
       rawStatusStr.includes('returning to origin') ||
+      rawStatusStr.includes('return to origin') ||
+      rawStatusStr.includes('return to orgin') ||
+      statusStr.includes('return to origin') ||
+      statusStr.includes('return to orgin') ||
       eventStr.includes('in transit') ||
       eventStr.includes('dispatched') ||
       remarksStr.includes('transit')
@@ -226,25 +412,40 @@ export function getCanonicalStatus(order: any): CanonicalLogisticsStatus {
     return 'RTO Initiated';
   }
 
-  // 3. Delivered (Do not infer delivered merely because AWB exists)
-  if (
+  // 3. Deleted (Genuinely deleted orders with no terminal delivery or valid cancellation)
+  if (isDeletedOrder(order)) {
+    return 'Deleted';
+  }
+
+  // 4. Delivered (Terminal delivery protection: physical delivery takes precedence when not RTO)
+  const isDelivered = 
+    botHasTerminalDelivery ||
+    isCurrentStatusDelivered ||
+    statusTypeStr === 'delivered' ||
     statusStr === 'delivered' || 
     rawStatusStr === 'delivered' || 
-    (eventStr.includes('delivered') && !eventStr.includes('undelivered') && !eventStr.includes('attempt'))
-  ) {
+    String(order.dispatch_status || '').toLowerCase().trim() === 'delivered' ||
+    Boolean(order.delivered_date || order.deliveredDate) ||
+    (eventStr.includes('delivered') && !eventStr.includes('undelivered') && !eventStr.includes('un delivered') && !eventStr.includes('attempt'));
+
+  if (isDelivered) {
     return 'Delivered';
   }
 
-  // 4. Delivery Attempt Failed / Undelivered
+  // 5. Delivery Attempt Failed / Undelivered (Never map generic Un Delivered to RTO)
   if (
+    statusTypeStr.includes('undelivered') ||
+    statusTypeStr.includes('un delivered') ||
     statusStr.includes('failed attempt') || 
     statusStr === 'failed attempt' ||
     rawStatusStr.includes('undelivered') || 
+    rawStatusStr.includes('un delivered') ||
     rawStatusStr.includes('attempt failed') || 
     rawStatusStr.includes('delivery failed') ||
     eventStr.includes('failed attempt') ||
     eventStr.includes('customer not available') ||
-    eventStr.includes('undelivered')
+    eventStr.includes('undelivered') ||
+    eventStr.includes('un delivered')
   ) {
     return 'Delivery Attempt Failed';
   }
@@ -713,6 +914,7 @@ export interface CourierPerformanceSummary {
   inTransit: number;
   otherStatuses: number;
   cancelled: number;
+  deleted?: number;
   deliveryRate: string;
   rtoRate: string;
   orders: any[];
@@ -721,6 +923,148 @@ export interface CourierPerformanceSummary {
   inTransitOrders?: any[];
   otherOrders?: any[];
   cancelledOrders?: any[];
+  deletedOrders?: any[];
+  otherStatusBreakdown?: Record<string, number>;
+}
+
+export interface OtherStatusOrderDetail {
+  orderId: string;
+  awbNumber: string;
+  customerName: string;
+  courier: string;
+  originalCarrierStatus: string;
+  normalizedStatus: string;
+  orderDate: string;
+  latestTrackingEvent: string;
+  classificationReason: string;
+  city?: string;
+  state?: string;
+  orderAmount?: number;
+  order: any;
+}
+
+/**
+ * Retrieves the genuine, un-normalized carrier status or operational tracking remark
+ * for an order classified under Other Statuses. Preserves carrier source integrity.
+ */
+export function getOrderOriginalCarrierStatus(order: any): string {
+  if (!order) return 'Awaiting Tracking Update';
+  const extra = order.extra_data || {};
+
+  // 1. Explicit carrier remarks (e.g. "Shipment damaged", "Package found in Audit", "Consignee Unavailable")
+  const remark = order.remarks || extra.delhivery_remarks || extra.remarks || order.lastEvent || extra.lastEvent;
+  if (remark && typeof remark === 'string' && remark.trim()) {
+    const rLower = remark.toLowerCase().trim();
+    if (!rLower.includes('sync not available') && !rLower.includes('parsing error') && !rLower.includes('tracking not uploaded')) {
+      const trimmed = remark.trim();
+      return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+    }
+  }
+
+  // 2. Carrier Current Status (from consignment register or tracking API)
+  const currentStatus = extra.current_status || extra['Current Status'] || extra['Current stauts'] || extra.delhivery_current_status || order.current_status || order.currentStatus;
+  if (currentStatus && typeof currentStatus === 'string' && currentStatus.trim() && currentStatus !== 'undefined' && currentStatus !== 'null') {
+    const cs = currentStatus.trim();
+    return cs.charAt(0).toUpperCase() + cs.slice(1);
+  }
+
+  // 3. Carrier Status Type
+  const statusType = extra.status_type || extra['Status Type'] || extra.delhivery_status_type || order.status_type;
+  if (statusType && typeof statusType === 'string' && statusType.trim() && statusType !== 'undefined' && statusType !== 'null') {
+    const st = statusType.trim();
+    return st.charAt(0).toUpperCase() + st.slice(1);
+  }
+
+  // 4. Shipment / Tracking status (e.g. "Awaiting Tracking Update")
+  const stat = order.status || order.shipment_status || extra.status;
+  if (stat && typeof stat === 'string' && stat.trim() && stat !== 'undefined' && stat !== 'null') {
+    return stat.trim();
+  }
+
+  // 5. Raw status
+  const raw = order.raw_status || order.rawStatus || extra.raw_status;
+  if (raw && typeof raw === 'string' && raw.trim() && raw !== 'undefined' && raw !== 'null') {
+    return raw.trim();
+  }
+
+  // 6. Dispatch status
+  const disp = order.dispatch_status || order.dispatchStatus;
+  if (disp && typeof disp === 'string' && disp.trim() && disp !== 'undefined' && disp !== 'null') {
+    return disp.trim();
+  }
+
+  return 'Awaiting Tracking Update';
+}
+
+/**
+ * Builds a comprehensive, transparent diagnostics object for any order in Other Statuses.
+ */
+export function getOtherStatusDetail(order: any): OtherStatusOrderDetail {
+  const extra = order.extra_data || {};
+  const rawId = order.order_id || order.orderId || order.id || '';
+  const orderId = String(rawId).replace(/^[#]/, '').trim();
+  const awbNumber = String(order.awb_number || order.awbNumber || extra.awb_number || extra.awb || '').trim() || 'No AWB';
+  const customerName = order.customer_name || order.customerName || 'Customer';
+  const courier = normalizeCourierName(order.courier || order.courier_name || extra.courier);
+  const originalCarrierStatus = getOrderOriginalCarrierStatus(order);
+  const normalizedStatus = getCanonicalStatus(order);
+  const orderDate = order.order_date || order.orderDate || 'N/A';
+  const city = order.city || extra.city || '';
+  const state = order.state || extra.state || '';
+  const orderAmount = parseOrderAmount(order.amount ?? order.totalAmount ?? order.price ?? order.order_total) || 0;
+
+  // Determine latest tracking event
+  const stTrack = extra.st_courier_tracking || {};
+  const botEvents: Array<{ activity?: string; location?: string; timestamp?: string }> = Array.isArray(stTrack.events) ? stTrack.events : [];
+  let latestTrackingEvent = 'Awaiting initial carrier report scan';
+
+  if (botEvents.length > 0 && botEvents[0]?.activity) {
+    latestTrackingEvent = `${botEvents[0].activity}${botEvents[0].location ? ` (${botEvents[0].location})` : ''}`;
+  } else if (order.remarks || extra.delhivery_remarks) {
+    const loc = order.last_location || order.lastLocation || extra.last_location;
+    latestTrackingEvent = `${order.remarks || extra.delhivery_remarks}${loc ? ` at ${loc}` : ''}`;
+  } else if (order.lastEvent || extra.lastEvent) {
+    latestTrackingEvent = order.lastEvent || extra.lastEvent;
+  } else if (order.dispatch_date || order.dispatchDate) {
+    latestTrackingEvent = `Dispatched on ${order.dispatch_date || order.dispatchDate}; awaiting courier milestone update`;
+  }
+
+  // Determine classification reason
+  let classificationReason = '';
+  const isSt = courier.toLowerCase().includes('st');
+  const cleanAwb = awbNumber.replace(/[^0-9]/g, '');
+
+  if (isSt && cleanAwb && cleanAwb.length !== 11) {
+    classificationReason = `Manual AWB (${awbNumber}, ${cleanAwb.length} digits) does not match standard 11-digit ST Courier format; not found in carrier consignment file.`;
+  } else if (isSt && cleanAwb.length === 11) {
+    classificationReason = `ST Courier waybill present but no delivery, RTO, or transit scan found in consignment files.`;
+  } else if (originalCarrierStatus.toLowerCase().includes('damaged')) {
+    classificationReason = `Carrier reported shipment damaged in transit; held at hub without delivery or RTO resolution.`;
+  } else if (originalCarrierStatus.toLowerCase().includes('audit')) {
+    classificationReason = `Package flagged during carrier hub audit; held in transit pending clearance.`;
+  } else if (originalCarrierStatus.toLowerCase().includes('unavailable') || originalCarrierStatus.toLowerCase().includes('attempt')) {
+    classificationReason = `Delivery attempt failed (consignee unavailable); awaiting carrier reattempt.`;
+  } else if (awbNumber === 'No AWB' || !cleanAwb) {
+    classificationReason = `Order has no waybill generated; excluded from carrier manifests.`;
+  } else {
+    classificationReason = `Dispatched order with AWB ${awbNumber}; awaiting terminal delivery or RTO confirmation.`;
+  }
+
+  return {
+    orderId,
+    awbNumber,
+    customerName,
+    courier,
+    originalCarrierStatus,
+    normalizedStatus,
+    orderDate,
+    latestTrackingEvent,
+    classificationReason,
+    city,
+    state,
+    orderAmount,
+    order
+  };
 }
 
 export function normalizeCourierName(courierName?: string | null): string {
@@ -801,6 +1145,10 @@ export interface RtoMetricsSummary {
   cancelledOrders: any[];
   cancelledCount: number;
   cancelledValue: number;
+  // Deleted metrics
+  deletedOrders?: any[];
+  deletedCount?: number;
+  deletedValue?: number;
   // Courier Performance
   courierPerformance: CourierPerformanceSummary[];
 }
@@ -851,6 +1199,11 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
   let cancelledCount = 0;
   let cancelledValue = 0;
 
+  // Deleted metrics
+  const deletedOrders: any[] = [];
+  let deletedCount = 0;
+  let deletedValue = 0;
+
   const rtoOrders: any[] = [];
   const seenOrderIds = new Set<string>();
   const courierMap = new Map<string, { 
@@ -861,12 +1214,15 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
     inTransit: number; 
     otherStatuses: number;
     cancelled: number;
+    deleted: number;
     orders: any[];
     deliveredOrders: any[];
     rtoOrders: any[];
     inTransitOrders: any[];
     otherOrders: any[];
     cancelledOrders: any[];
+    deletedOrders: any[];
+    otherStatusBreakdown: Record<string, number>;
   }>();
 
   orders.forEach(order => {
@@ -889,17 +1245,30 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
         inTransit: 0, 
         otherStatuses: 0,
         cancelled: 0,
+        deleted: 0,
         orders: [],
         deliveredOrders: [],
         rtoOrders: [],
         inTransitOrders: [],
         otherOrders: [],
-        cancelledOrders: []
+        cancelledOrders: [],
+        deletedOrders: [],
+        otherStatusBreakdown: {}
       });
     }
     const cEntry = courierMap.get(courier)!;
     cEntry.total++;
     cEntry.orders.push(order);
+
+    // 0. Handle deleted orders (tracked under courier reconciliation, excluded from active shipments and delivery/RTO rates)
+    if (canonical === 'Deleted') {
+      deletedCount++;
+      deletedValue += rawAmt;
+      deletedOrders.push(order);
+      cEntry.deleted++;
+      cEntry.deletedOrders.push(order);
+      return;
+    }
 
     // 1. Handle cancelled orders (tracked under courier reconciliation, excluded from delivery/RTO rates)
     if (canonical === 'Cancelled') {
@@ -979,6 +1348,8 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
     } else {
       cEntry.otherStatuses++;
       cEntry.otherOrders.push(order);
+      const origStatus = getOrderOriginalCarrierStatus(order);
+      cEntry.otherStatusBreakdown[origStatus] = (cEntry.otherStatusBreakdown[origStatus] || 0) + 1;
     }
   });
 
@@ -989,7 +1360,7 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
   const deliveryRate = concluded > 0 ? ((deliveredCount / concluded) * 100).toFixed(1) : '0.0';
 
   const courierPerformance: CourierPerformanceSummary[] = Array.from(courierMap.values()).map(c => {
-    const activeTotal = c.total - c.cancelled;
+    const activeTotal = c.total - c.cancelled - (c.deleted || 0);
     const conc = c.delivered + c.rto;
     return {
       courier: c.courier,
@@ -999,6 +1370,7 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
       inTransit: c.inTransit,
       otherStatuses: c.otherStatuses,
       cancelled: c.cancelled,
+      deleted: c.deleted || 0,
       deliveryRate: conc > 0 
         ? `${((c.delivered / conc) * 100).toFixed(1)}%` 
         : (activeTotal > 0 ? `${((c.delivered / activeTotal) * 100).toFixed(1)}%` : '0.0%'),
@@ -1010,7 +1382,9 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
       rtoOrders: c.rtoOrders,
       inTransitOrders: c.inTransitOrders,
       otherOrders: c.otherOrders,
-      cancelledOrders: c.cancelledOrders
+      cancelledOrders: c.cancelledOrders,
+      deletedOrders: c.deletedOrders || [],
+      otherStatusBreakdown: c.otherStatusBreakdown
     };
   }).sort((a, b) => b.total - a.total);
 
@@ -1057,13 +1431,16 @@ export function calculateCanonicalRtoMetrics(orders: any[], options?: { delivere
     deliveredPartialCodOrders,
     deliveredPartialCodValue,
     deliveryRate,
-    // In Transit & Cancelled
+    // In Transit & Cancelled & Deleted
     inTransitOrders,
     inTransitCount,
     inTransitValue,
     cancelledOrders,
     cancelledCount,
     cancelledValue,
+    deletedOrders,
+    deletedCount,
+    deletedValue,
     // Courier Performance
     courierPerformance
   };

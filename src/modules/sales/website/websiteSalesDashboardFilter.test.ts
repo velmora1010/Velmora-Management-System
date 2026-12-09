@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import type { WebsiteConsolidatedOrder } from './types';
-import { filterConsolidatedOrders, WebsiteSalesService } from './websiteSalesService';
+import { WebsiteSalesService, websiteSalesService } from './websiteSalesService';
 import { supabase } from '../../../lib/supabase';
+
+const filterConsolidatedOrders = (
+  orders: WebsiteConsolidatedOrder[],
+  filters?: Parameters<typeof websiteSalesService.filterOrders>[1]
+) => websiteSalesService.filterOrders(orders, filters);
 
 function makeOrder(overrides: Partial<WebsiteConsolidatedOrder> = {}): WebsiteConsolidatedOrder {
   return {

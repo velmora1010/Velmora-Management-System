@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
-import { Ticket, ListTodo, CheckCircle2, LayoutDashboard, ChevronLeft } from 'lucide-react';
+import { Ticket, ListTodo, CheckCircle2, LayoutDashboard, ChevronLeft, PackageCheck, Plus } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import { isResendProductTicket } from '../config/ticketConfig';
 import { ErrorBoundary } from '../components/system/ErrorBoundary';
 
 export const CustomerTicketsLayout = () => {
@@ -9,13 +10,14 @@ export const CustomerTicketsLayout = () => {
   const navigate = useNavigate();
 
   const [openCount, setOpenCount] = useState(0);
+  const [resendCount, setResendCount] = useState(0);
   const [resolvedCount, setResolvedCount] = useState(0);
 
   const fetchCounts = async () => {
     try {
-      const { count: open } = await supabase
+      const { data: openData } = await supabase
         .from('customer_tickets')
-        .select('*', { count: 'exact', head: true })
+        .select('issue_type, sub_issue')
         .neq('status', 'Resolved');
 
       const { count: resolved } = await supabase
@@ -23,7 +25,12 @@ export const CustomerTicketsLayout = () => {
         .select('*', { count: 'exact', head: true })
         .eq('status', 'Resolved');
 
-      setOpenCount(open || 0);
+      const totalActive = (openData || []).length;
+      const resend = (openData || []).filter(t => isResendProductTicket({ issueType: t.issue_type, subIssue: t.sub_issue })).length;
+      const normalOpen = totalActive - resend;
+
+      setOpenCount(normalOpen > 0 ? normalOpen : 0);
+      setResendCount(resend || 0);
       setResolvedCount(resolved || 0);
     } catch (err) {
       console.error('Failed to fetch ticket counts from Supabase:', err);
@@ -71,6 +78,13 @@ export const CustomerTicketsLayout = () => {
       badgeColor: 'bg-rose-500/20 text-rose-400 border border-rose-500/30' 
     },
     { 
+      name: 'Resend Products', 
+      href: '/tickets/resend', 
+      icon: PackageCheck, 
+      count: resendCount, 
+      badgeColor: 'bg-amber-500/20 text-amber-400 border border-amber-500/30' 
+    },
+    { 
       name: 'Resolved Tickets', 
       href: '/tickets/resolved', 
       icon: CheckCircle2, 
@@ -96,20 +110,33 @@ export const CustomerTicketsLayout = () => {
             </div>
           </div>
 
-          <button
-            onClick={() => {
-              if (location.pathname.startsWith('/tickets/open') || location.pathname.startsWith('/tickets/dashboard') || location.pathname.startsWith('/tickets/resolved')) {
-                navigate('/');
-              } else {
-                navigate('/tickets/open');
-              }
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-background border border-border/70 text-muted hover:text-white hover:border-border transition-colors text-sm font-medium cursor-pointer"
-            title="Go Back"
-          >
-            <ChevronLeft size={18} />
-            <span className="hidden sm:inline">Back</span>
-          </button>
+          <div className="flex items-center gap-3">
+            {location.pathname !== '/tickets/new' && (
+              <Link
+                to="/tickets/new"
+                className="bg-primary hover:bg-primary/90 text-white px-3.5 py-1.5 rounded-xl flex items-center gap-2 font-medium transition-colors text-sm shadow-md shadow-primary/20"
+                title="Add New Customer Ticket"
+              >
+                <Plus size={16} />
+                <span>Add Ticket</span>
+              </Link>
+            )}
+
+            <button
+              onClick={() => {
+                if (location.pathname.startsWith('/tickets/open') || location.pathname.startsWith('/tickets/dashboard') || location.pathname.startsWith('/tickets/resolved') || location.pathname.startsWith('/tickets/resend')) {
+                  navigate('/');
+                } else {
+                  navigate('/tickets/open');
+                }
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-background border border-border/70 text-muted hover:text-white hover:border-border transition-colors text-sm font-medium cursor-pointer"
+              title="Go Back"
+            >
+              <ChevronLeft size={18} />
+              <span className="hidden sm:inline">Back</span>
+            </button>
+          </div>
         </div>
 
         {/* Horizontal Navigation Tabs */}

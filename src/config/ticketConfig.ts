@@ -79,28 +79,33 @@ export const DEFAULT_SUB_OPTIONS_MAP: Record<DefaultIssueType, string[]> = {
     'Resend Product'
   ],
   'Shipment Lost': [
+    'Resend Product',
+    'Resend Shipment',
     'Courier Claim',
-    'Refund Customer',
-    'Resend Shipment'
+    'Refund Customer'
   ],
   'Shipment Damaged in Transit': [
+    'Resend Product',
+    'Resend Shipment',
     'Courier Claim',
-    'Refund Customer',
-    'Resend Shipment'
+    'Refund Customer'
   ],
   'Damaged Product': [
-    'Refund Amount',
-    'Resend Product'
+    'Resend Product',
+    'Refund Amount'
   ],
   'Missing Product': [
+    'Resend Product',
     'Resend Missing Product',
     'Refund Amount'
   ],
   'Wrong Product': [
+    'Resend Product',
     'Replacement / Resend Product',
     'Refund Amount'
   ],
   'Wrong Quantity': [
+    'Resend Product',
     'Resend Missing Quantity',
     'Refund Amount'
   ],
@@ -109,11 +114,22 @@ export const DEFAULT_SUB_OPTIONS_MAP: Record<DefaultIssueType, string[]> = {
     'Partial Refund',
     'Full Refund'
   ],
+  'Leakage Issue': [
+    'Resend Product',
+    'Partial Refund',
+    'Full Refund'
+  ],
+  'Delivery Issue': [
+    'Resend Product',
+    'Refund Amount',
+    'Reattempt Delivery'
+  ],
   'Expired / Near Expiry Product': [
     'Resend Product',
     'Full Refund'
   ],
   'Replacement': [
+    'Resend Product',
     'Resend Same Product',
     'Resend Different Product',
     'Refund Instead'
@@ -171,6 +187,11 @@ export const getSubOptionsForIssueType = (
     }
   }
 
+  // If no options exist for this issue type, supply standard resolutions including Resend Product
+  if (combined.length === 0) {
+    return ['Resend Product', 'Refund Amount', 'Replacement', 'Resolved'];
+  }
+
   return combined;
 };
 
@@ -183,16 +204,42 @@ export const hasSubOptions = (
 };
 
 export const getSubIssueLabel = (issueType: IssueType | string): string => {
-  if (!issueType) return 'Sub-Issue / Resolution *';
-  const typeLower = issueType.toLowerCase();
-  if ([
-    'rto issue', 'shipment lost', 'shipment damaged in transit', 
-    'damaged product', 'missing product', 'wrong product', 
-    'wrong quantity', 'leaked / spilled product', 'expired / near expiry product', 
-    'replacement', 'refund', 'payment issue'
-  ].includes(typeLower)) {
-    return 'Resolution Required *';
-  }
-  return 'Sub-Issue / Resolution *';
+  if (!issueType) return 'Resolution Required *';
+  return 'Resolution Required *';
 };
+
+/**
+ * Determines whether a ticket qualifies for the Resend Products section.
+ * Criteria: Resolution Required (subIssue / sub_issue) is set to "Resend Product".
+ * This applies to ALL issue types (RTO Issue, Damaged Product, Missing Product, Wrong Product, Leakage Issue, Delivery Issue, etc.).
+ */
+export const isResendProductTicket = (ticket: {
+  issueType?: string | null;
+  subIssue?: string | null;
+  sub_issue?: string | null;
+}): boolean => {
+  const sub = (ticket.subIssue || ticket.sub_issue || '').trim().toLowerCase();
+  if (!sub) return false;
+
+  // Primary criteria: Resolution Required is "Resend Product" or contains/starts with "resend"
+  // Handles:
+  // - "Resend Product"
+  // - "Resend"
+  // - "Resend Missing Product"
+  // - "Replacement / Resend Product"
+  // - "Resend Same Product"
+  // - "Resend Different Product"
+  // - "Resend Shipment"
+  // Strictly excludes refunds, cancellations, customer wait, etc.
+  return (
+    sub === 'resend product' ||
+    sub === 'resend' ||
+    sub.startsWith('resend product') ||
+    sub.includes('resend product') ||
+    sub.startsWith('resend')
+  );
+};
+
+// Backward-compatibility export
+export const isRtoResendTicket = isResendProductTicket;
 

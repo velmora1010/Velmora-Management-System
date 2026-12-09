@@ -1,6 +1,8 @@
 import { supabase } from '../lib/supabase';
 import type { CustomerTicket, CustomCourierPartnerRecord } from '../types/customer-tickets';
 import { logActivity } from './activityService';
+import { isResendProductTicket, isRtoResendTicket } from '../config/ticketConfig';
+import type { DateRange } from '../components/ui/DateRangePickerModal';
 
 const normalizeDate = (val?: string | null): string | null => {
   if (!val || typeof val !== 'string' || !val.trim()) return null;
@@ -94,7 +96,7 @@ export const customerTicketsService = {
       .neq('status', 'Resolved')
       .order('created_at', { ascending: false });
     if (error) throw error;
-    return (data || []).map(mapFromDb);
+    return (data || []).map(mapFromDb).filter(t => !isResendProductTicket(t));
   },
 
   async getResolvedTickets() {
@@ -105,6 +107,44 @@ export const customerTicketsService = {
       .order('created_at', { ascending: false });
     if (error) throw error;
     return (data || []).map(mapFromDb);
+  },
+
+  async getResendTickets(dateRange?: DateRange | null) {
+    let query = supabase
+      .from('customer_tickets')
+      .select('*')
+      .neq('status', 'Resolved')
+      .order('created_at', { ascending: false });
+
+    if (dateRange?.startDate) {
+      query = query.gte('created_at', dateRange.startDate.toISOString());
+    }
+    if (dateRange?.endDate) {
+      query = query.lte('created_at', dateRange.endDate.toISOString());
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+    return (data || []).map(mapFromDb).filter(isResendProductTicket);
+  },
+
+  async getDeliveredResendTickets(dateRange?: DateRange | null) {
+    let query = supabase
+      .from('customer_tickets')
+      .select('*')
+      .eq('status', 'Resolved')
+      .order('resolved_at', { ascending: false });
+
+    if (dateRange?.startDate) {
+      query = query.gte('created_at', dateRange.startDate.toISOString());
+    }
+    if (dateRange?.endDate) {
+      query = query.lte('created_at', dateRange.endDate.toISOString());
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+    return (data || []).map(mapFromDb).filter(isResendProductTicket);
   },
 
   async getTicketById(id: number) {
@@ -315,7 +355,8 @@ export const customerTicketsService = {
     
     // Summary counts
     const totalTickets = allTickets.length;
-    const openTickets = allTickets.filter(t => t.status !== 'Resolved').length;
+    const openTickets = allTickets.filter(t => t.status !== 'Resolved' && !isResendProductTicket(t)).length;
+    const resendTickets = allTickets.filter(t => t.status !== 'Resolved' && isResendProductTicket(t)).length;
     const inProgressTickets = allTickets.filter(t => t.status === 'In Progress').length;
     const resolvedTickets = allTickets.filter(t => t.status === 'Resolved').length;
     
