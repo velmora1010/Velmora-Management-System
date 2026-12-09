@@ -40,6 +40,120 @@ const UPLOADS_KEY = 'website_sales_upload_batches';
 const RAW_ROWS_KEY = 'website_sales_raw_order_rows';
 const ORDERS_KEY = 'website_sales_consolidated_orders';
 
+export function filterConsolidatedOrders(
+  orders: WebsiteConsolidatedOrder[],
+  filters?: WebsiteSalesFilterState & { batchId?: string; selectedDate?: string }
+): WebsiteConsolidatedOrder[] {
+  if (!filters) return orders;
+
+  return orders.filter(o => {
+    if (filters.batchId && o.upload_batch_id !== filters.batchId) return false;
+    if (filters.startDate && filters.endDate) {
+      if (!o.order_date || o.order_date < filters.startDate || o.order_date > filters.endDate) return false;
+    } else if (filters.selectedDate && o.order_date !== filters.selectedDate) {
+      return false;
+    }
+
+    if (filters.orderIdSearch && filters.orderIdSearch.trim()) {
+      const targetId = normalizeOrderId(filters.orderIdSearch);
+      const itemOrderId = normalizeOrderId(o.order_id);
+      if (itemOrderId !== targetId) return false;
+    }
+
+    if (filters.customerNameSearch && filters.customerNameSearch.trim()) {
+      const q = normalizeCustomerName(filters.customerNameSearch);
+      const oName = normalizeCustomerName(o.customer_name);
+      if (!oName.includes(q)) return false;
+    }
+
+    if (filters.phoneSearch && filters.phoneSearch.trim()) {
+      const q = normalizePhoneDigits(filters.phoneSearch);
+      const orderPhone = normalizePhoneDigits(o.phone);
+      const rawPhoneDigits = String(o.phone || '').replace(/\D/g, '');
+      if (q && !orderPhone.includes(q) && !rawPhoneDigits.includes(q)) return false;
+    }
+
+    if (filters.state || filters.city || (filters.states && filters.states.length > 0) || (filters.cities && filters.cities.length > 0) || (filters.pincodes && filters.pincodes.length > 0)) {
+      const selectedStates = filters.states && filters.states.length > 0 ? filters.states : (filters.state ? [filters.state] : []);
+      const selectedCities = filters.cities && filters.cities.length > 0 ? filters.cities : (filters.city ? [filters.city] : []);
+      const selectedPincodes = filters.pincodes && filters.pincodes.length > 0 ? filters.pincodes : [];
+      if (!orderMatchesLocationFilter(o, selectedStates, selectedCities, selectedPincodes)) return false;
+    }
+    if (filters.paymentMode && o.payment_mode !== filters.paymentMode) return false;
+    if (filters.offer && o.offer !== filters.offer) return false;
+
+    if (filters.batchIds && filters.batchIds.length > 0 && !filters.batchIds.includes(o.upload_batch_id)) return false;
+    if (filters.paymentModes && filters.paymentModes.length > 0 && !filters.paymentModes.includes(o.payment_mode)) return false;
+    if (filters.offers && filters.offers.length > 0 && !filters.offers.includes(o.offer || 'No Offer')) return false;
+
+    if (filters.minPrice && !isNaN(parseFloat(filters.minPrice)) && o.price < parseFloat(filters.minPrice)) return false;
+    if (filters.maxPrice && !isNaN(parseFloat(filters.maxPrice)) && o.price > parseFloat(filters.maxPrice)) return false;
+
+    if (filters.minRemainingCod && !isNaN(parseFloat(filters.minRemainingCod))) {
+      const rem = o.remaining_payable ?? (o.payment_mode === 'COD' ? o.price : 0);
+      if (rem < parseFloat(filters.minRemainingCod)) return false;
+    }
+    if (filters.maxRemainingCod && !isNaN(parseFloat(filters.maxRemainingCod))) {
+      const rem = o.remaining_payable ?? (o.payment_mode === 'COD' ? o.price : 0);
+      if (rem > parseFloat(filters.maxRemainingCod)) return false;
+    }
+
+    if (filters.products && filters.products.length > 0) {
+      const hasProd = o.items
+        ? o.items.some(it => filters.products!.includes(it.product_name.trim()))
+        : filters.products.some(p => o.product_name.includes(p));
+      if (!hasProd) return false;
+    } else if (filters.product) {
+      const prodSearch = filters.product.toLowerCase();
+      const hasMatch = o.product_name.toLowerCase().includes(prodSearch) ||
+        (o.items && o.items.some(it => it.product_name.toLowerCase().includes(prodSearch)));
+      if (!hasMatch) return false;
+    }
+
+    if (filters.quantities && filters.quantities.length > 0) {
+      const qty = o.total_quantity || 1;
+      const matched = filters.quantities.some(q => {
+        if (q === '1' && qty === 1) return true;
+        if (q === '2' && qty === 2) return true;
+        if (q === '3' && qty === 3) return true;
+        if (q === '4' && qty === 4) return true;
+        if (q === '5+' && qty >= 5) return true;
+        return false;
+      });
+      if (!matched) return false;
+    }
+
+    if (filters.orderTypes && filters.orderTypes.length > 0) {
+      const itemCount = o.items ? o.items.length : 1;
+      const totalQty = o.total_quantity || 1;
+      const matched = filters.orderTypes.some(ot => {
+        if (ot === 'Single Product Order' && itemCount === 1) return true;
+        if (ot === 'Multi Product Order' && itemCount > 1) return true;
+        if (ot === 'Single Unit Order' && totalQty === 1) return true;
+        if (ot === 'Multi Unit Order' && totalQty > 1) return true;
+        if (ot === 'One Product, Multiple Quantity' && itemCount === 1 && totalQty > 1) return true;
+        if (ot === 'Multiple Products, Multiple Quantity' && itemCount > 1 && totalQty > 1) return true;
+        return false;
+      });
+      if (!matched) return false;
+    }
+
+    if (filters.searchQuery) {
+      const q = filters.searchQuery.toLowerCase().trim();
+      const matchesId = o.order_id.toLowerCase().includes(q);
+      const matchesName = o.customer_name.toLowerCase().includes(q);
+      const matchesPhone = o.phone.toLowerCase().includes(q);
+      const matchesProd = o.product_name.toLowerCase().includes(q);
+      const matchesCity = o.city.toLowerCase().includes(q);
+      if (!matchesId && !matchesName && !matchesPhone && !matchesProd && !matchesCity) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
 export class WebsiteSalesService {
   private isMigrated = false;
 
@@ -53,6 +167,14 @@ export class WebsiteSalesService {
     this.isMigrated = true;
 
     try {
+      // Fast-path: skip Supabase HEAD count check when no legacy localStorage keys exist
+      if (typeof localStorage === 'undefined') return;
+      const localBatchesStr = localStorage.getItem(UPLOADS_KEY);
+      const localRawStr = localStorage.getItem(RAW_ROWS_KEY);
+      const localOrdersStr = localStorage.getItem(ORDERS_KEY);
+
+      if (!localBatchesStr && !localRawStr && !localOrdersStr) return;
+
       // Check if sales_orders already has data in Supabase
       const { count, error } = await supabase
         .from('sales_orders')
@@ -66,13 +188,6 @@ export class WebsiteSalesService {
         localStorage.removeItem(ORDERS_KEY);
         return;
       }
-
-      // Check if localStorage has historical Website Sales data to migrate
-      const localBatchesStr = localStorage.getItem(UPLOADS_KEY);
-      const localRawStr = localStorage.getItem(RAW_ROWS_KEY);
-      const localOrdersStr = localStorage.getItem(ORDERS_KEY);
-
-      if (!localBatchesStr && !localOrdersStr) return;
 
       const localBatches: WebsiteUploadBatch[] = localBatchesStr ? JSON.parse(localBatchesStr) : [];
       const localRaw: WebsiteRawOrderRow[] = localRawStr ? JSON.parse(localRawStr) : [];
@@ -749,114 +864,7 @@ export class WebsiteSalesService {
       };
     });
 
-    if (!filters) return orders;
-
-    return orders.filter(o => {
-      if (filters.batchId && o.upload_batch_id !== filters.batchId) return false;
-      if (filters.startDate && filters.endDate) {
-        if (!o.order_date || o.order_date < filters.startDate || o.order_date > filters.endDate) return false;
-      } else if (filters.selectedDate && o.order_date !== filters.selectedDate) {
-        return false;
-      }
-
-      if (filters.orderIdSearch && filters.orderIdSearch.trim()) {
-        const targetId = normalizeOrderId(filters.orderIdSearch);
-        const itemOrderId = normalizeOrderId(o.order_id);
-        if (itemOrderId !== targetId) return false;
-      }
-
-      if (filters.customerNameSearch && filters.customerNameSearch.trim()) {
-        const q = normalizeCustomerName(filters.customerNameSearch);
-        const oName = normalizeCustomerName(o.customer_name);
-        if (!oName.includes(q)) return false;
-      }
-
-      if (filters.phoneSearch && filters.phoneSearch.trim()) {
-        const q = normalizePhoneDigits(filters.phoneSearch);
-        const orderPhone = normalizePhoneDigits(o.phone);
-        const rawPhoneDigits = String(o.phone || '').replace(/\D/g, '');
-        if (q && !orderPhone.includes(q) && !rawPhoneDigits.includes(q)) return false;
-      }
-
-      if (filters.state || filters.city || (filters.states && filters.states.length > 0) || (filters.cities && filters.cities.length > 0) || (filters.pincodes && filters.pincodes.length > 0)) {
-        const selectedStates = filters.states && filters.states.length > 0 ? filters.states : (filters.state ? [filters.state] : []);
-        const selectedCities = filters.cities && filters.cities.length > 0 ? filters.cities : (filters.city ? [filters.city] : []);
-        const selectedPincodes = filters.pincodes && filters.pincodes.length > 0 ? filters.pincodes : [];
-        if (!orderMatchesLocationFilter(o, selectedStates, selectedCities, selectedPincodes)) return false;
-      }
-      if (filters.paymentMode && o.payment_mode !== filters.paymentMode) return false;
-      if (filters.offer && o.offer !== filters.offer) return false;
-
-      if (filters.batchIds && filters.batchIds.length > 0 && !filters.batchIds.includes(o.upload_batch_id)) return false;
-      if (filters.paymentModes && filters.paymentModes.length > 0 && !filters.paymentModes.includes(o.payment_mode)) return false;
-      if (filters.offers && filters.offers.length > 0 && !filters.offers.includes(o.offer || 'No Offer')) return false;
-
-      if (filters.minPrice && !isNaN(parseFloat(filters.minPrice)) && o.price < parseFloat(filters.minPrice)) return false;
-      if (filters.maxPrice && !isNaN(parseFloat(filters.maxPrice)) && o.price > parseFloat(filters.maxPrice)) return false;
-
-      if (filters.minRemainingCod && !isNaN(parseFloat(filters.minRemainingCod))) {
-        const rem = o.remaining_payable ?? (o.payment_mode === 'COD' ? o.price : 0);
-        if (rem < parseFloat(filters.minRemainingCod)) return false;
-      }
-      if (filters.maxRemainingCod && !isNaN(parseFloat(filters.maxRemainingCod))) {
-        const rem = o.remaining_payable ?? (o.payment_mode === 'COD' ? o.price : 0);
-        if (rem > parseFloat(filters.maxRemainingCod)) return false;
-      }
-
-      if (filters.products && filters.products.length > 0) {
-        const hasProd = o.items
-          ? o.items.some(it => filters.products!.includes(it.product_name.trim()))
-          : filters.products.some(p => o.product_name.includes(p));
-        if (!hasProd) return false;
-      } else if (filters.product) {
-        const prodSearch = filters.product.toLowerCase();
-        const hasMatch = o.product_name.toLowerCase().includes(prodSearch) ||
-          (o.items && o.items.some(it => it.product_name.toLowerCase().includes(prodSearch)));
-        if (!hasMatch) return false;
-      }
-
-      if (filters.quantities && filters.quantities.length > 0) {
-        const qty = o.total_quantity || 1;
-        const matched = filters.quantities.some(q => {
-          if (q === '1' && qty === 1) return true;
-          if (q === '2' && qty === 2) return true;
-          if (q === '3' && qty === 3) return true;
-          if (q === '4' && qty === 4) return true;
-          if (q === '5+' && qty >= 5) return true;
-          return false;
-        });
-        if (!matched) return false;
-      }
-
-      if (filters.orderTypes && filters.orderTypes.length > 0) {
-        const itemCount = o.items ? o.items.length : 1;
-        const totalQty = o.total_quantity || 1;
-        const matched = filters.orderTypes.some(ot => {
-          if (ot === 'Single Product Order' && itemCount === 1) return true;
-          if (ot === 'Multi Product Order' && itemCount > 1) return true;
-          if (ot === 'Single Unit Order' && totalQty === 1) return true;
-          if (ot === 'Multi Unit Order' && totalQty > 1) return true;
-          if (ot === 'One Product, Multiple Quantity' && itemCount === 1 && totalQty > 1) return true;
-          if (ot === 'Multiple Products, Multiple Quantity' && itemCount > 1 && totalQty > 1) return true;
-          return false;
-        });
-        if (!matched) return false;
-      }
-
-      if (filters.searchQuery) {
-        const q = filters.searchQuery.toLowerCase().trim();
-        const matchesId = o.order_id.toLowerCase().includes(q);
-        const matchesName = o.customer_name.toLowerCase().includes(q);
-        const matchesPhone = o.phone.toLowerCase().includes(q);
-        const matchesProd = o.product_name.toLowerCase().includes(q);
-        const matchesCity = o.city.toLowerCase().includes(q);
-        if (!matchesId && !matchesName && !matchesPhone && !matchesProd && !matchesCity) {
-          return false;
-        }
-      }
-
-      return true;
-    });
+    return filterConsolidatedOrders(orders, filters);
   }
 
   // Reprocess existing upload batch using preserved sales_raw_data

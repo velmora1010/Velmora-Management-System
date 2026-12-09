@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { 
   TrendingUp, 
@@ -20,7 +20,7 @@ import {
   PieChart as PieIcon
 } from 'lucide-react';
 import type { WebsiteConsolidatedOrder, WebsiteUploadBatch, WebsiteSalesFilterState } from './types';
-import { websiteSalesService } from './websiteSalesService';
+import { websiteSalesService, filterConsolidatedOrders } from './websiteSalesService';
 import { 
   getTodayInBusinessTimezone, 
   formatSalesDateDisplay, 
@@ -85,6 +85,7 @@ export const WebsiteDashboard: React.FC = () => {
   const { 
     startDate: salesStartDate, 
     endDate: salesEndDate, 
+    isDateRangeReady,
     setDateRange, 
     resetToToday: handleResetToday, 
     shiftRange 
@@ -94,7 +95,6 @@ export const WebsiteDashboard: React.FC = () => {
 
   const [batches, setBatches] = useState<WebsiteUploadBatch[]>([]);
   const [allOrders, setAllOrders] = useState<WebsiteConsolidatedOrder[]>([]);
-  const [orders, setOrders] = useState<WebsiteConsolidatedOrder[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
 
   // Drawer & Filter state
@@ -127,42 +127,80 @@ export const WebsiteDashboard: React.FC = () => {
     }
   }, [searchParams]);
 
-  // Load dataset on date range change or applied filter change
+  const loadBatches = useCallback(async () => {
+    try {
+      const bList = await websiteSalesService.getUploadBatches();
+      setBatches(bList);
+    } catch (err) {
+      console.error('Failed to load upload batches:', err);
+    }
+  }, []);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      // Fetch period dataset once; drawer filters are applied in-memory via filterConsolidatedOrders
+      const periodDataset = await websiteSalesService.getConsolidatedOrders({
+        startDate: salesStartDate,
+        endDate: salesEndDate
+      });
+      setAllOrders(periodDataset);
+    } catch (err) {
+      console.error('Failed to load website sales orders:', err);
+      toast.error('Failed to load website sales orders. Please retry.');
+    } finally {
+      setLoading(false);
+    }
+  }, [salesStartDate, salesEndDate]);
+
+  // Fetch upload batches once on initial mount
+  useEffect(() => {
+    loadBatches();
+  }, [loadBatches]);
+
+  // Refresh upload batches and orders after upload completion events
+  useEffect(() => {
+    const handleSalesUpdated = () => {
+      loadBatches();
+      loadData();
+    };
+    window.addEventListener('velmora:website_sales_updated', handleSalesUpdated);
+    return () => window.removeEventListener('velmora:website_sales_updated', handleSalesUpdated);
+  }, [loadBatches, loadData]);
+
+  // Reset chart slice selection whenever date range or applied drawer filters change
   useEffect(() => {
     setDashboardPaymentCardSlice(null);
     setDashboardProductCardSlice(null);
     setDashboardOfferCardSlice(null);
     setDashboardStateCardSlice(null);
-    loadData();
   }, [salesStartDate, salesEndDate, appliedFilters]);
 
-  const loadData = async () => {
-    setLoading(true);
-    const bList = await websiteSalesService.getUploadBatches();
-    setBatches(bList);
+  // Load dataset only once initial date range is ready and URL params (if any) have synced
+  useEffect(() => {
+    if (!isDateRangeReady) return;
 
-    // Fetch full period dataset for dropdown options
-    const periodDataset = await websiteSalesService.getConsolidatedOrders({
-      startDate: salesStartDate,
-      endDate: salesEndDate
-    });
-    setAllOrders(periodDataset);
+    const qFrom = searchParams.get('from');
+    const qTo = searchParams.get('to');
+    const qDate = searchParams.get('date');
+    if (qFrom && qTo && qFrom.match(/^\d{4}-\d{2}-\d{2}$/) && qTo.match(/^\d{4}-\d{2}-\d{2}$/)) {
+      if (qFrom !== salesStartDate || qTo !== salesEndDate) return;
+    } else if (qDate && qDate.match(/^\d{4}-\d{2}-\d{2}$/)) {
+      if (qDate !== salesStartDate || qDate !== salesEndDate) return;
+    }
 
-    // Filter using selected date range + applied dashboard filters
-    const ordList = await websiteSalesService.getConsolidatedOrders({
-      ...appliedFilters,
-      startDate: salesStartDate,
-      endDate: salesEndDate
-    });
+    loadData();
+  }, [isDateRangeReady, salesStartDate, salesEndDate, searchParams, loadData]);
 
-    setOrders(ordList);
-    setLoading(false);
-  };
+  const orders = useMemo(
+    () => filterConsolidatedOrders(allOrders, appliedFilters),
+    [allOrders, appliedFilters]
+  );
 
   const handleDeleteBatch = async (id: string, name: string) => {
     if (window.confirm(`Are you sure you want to delete batch "${name}" and all its raw & consolidated data?`)) {
       await websiteSalesService.deleteUploadBatch(id);
-      loadData();
+      await Promise.all([loadBatches(), loadData()]);
     }
   };
 
