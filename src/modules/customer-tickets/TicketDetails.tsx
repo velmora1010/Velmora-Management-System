@@ -1,18 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Save, ArrowLeft, Trash2, Image as ImageIcon, RefreshCw, X, Download, Upload, FileText, CheckCircle2, AlertCircle, PackageCheck } from 'lucide-react';
+import { Save, ArrowLeft, Trash2, Image as ImageIcon, RefreshCw, X, Download, Upload, FileText, CheckCircle2, AlertCircle, PackageCheck, Loader } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
-import { customerTicketsService, downloadFileBlob } from '../../services/customerTicketsService';
+import { customerTicketsService, downloadFileBlob, formatTicketError, type TicketErrorState } from '../../services/customerTicketsService';
 import type { CustomerTicket, TicketStatus, IssueType, TicketPriority, TicketPlatform, CustomIssueTypeRecord } from '../../types/customer-tickets';
 import { DEFAULT_ISSUE_TYPES, getSubOptionsForIssueType, hasSubOptions, getSubIssueLabel, isResendProductTicket } from '../../config/ticketConfig';
 import { AddCategoryModal } from './AddCategoryModal';
 import { ConfirmResolutionModal } from './ConfirmResolutionModal';
+import { TicketLoadErrorState } from '../../components/customer-tickets/TicketLoadErrorState';
+import { useCustomerTickets } from '../../contexts/CustomerTicketsContext';
 import toast from 'react-hot-toast';
 
 export const TicketDetails = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { findCachedTicketById } = useCustomerTickets();
   const [ticket, setTicket] = useState<CustomerTicket | null>(null);
+  const [loadingTicket, setLoadingTicket] = useState(true);
+  const [loadError, setLoadError] = useState<TicketErrorState | null>(null);
+  const isMountedRef = useRef(true);
   const [status, setStatus] = useState<TicketStatus>('Open');
   const [platform, setPlatform] = useState<TicketPlatform | string>('');
   const [issueType, setIssueType] = useState<IssueType>('Transport Issue');
@@ -84,10 +90,79 @@ export const TicketDetails = () => {
     setCustomIssueTypeIdMap(idMap);
   };
 
+  const hydrateTicketState = useCallback((data: CustomerTicket) => {
+    setTicket(data);
+    setStatus(data.status);
+    setPlatform(data.platform || '');
+    setIssueType(data.issueType || DEFAULT_ISSUE_TYPES[0]);
+    setSubIssue(data.subIssue || '');
+    setPriority(data.priority || 'Low');
+    setAmount(data.amount !== undefined && data.amount !== null ? String(data.amount) : '');
+    setInternalNotes(data.internalNotes || '');
+    setResolutionNotes(data.resolutionNotes || '');
+    setQrImageUrl(data.qrImageUrl || null);
+    setPaymentProofUrl(data.paymentProofUrl || null);
+    setPaymentProofName(data.paymentProofName || null);
+  }, []);
+
+  const loadTicket = useCallback(async (ticketId: number) => {
+    if (!Number.isFinite(ticketId)) {
+      setLoadError(formatTicketError(new Error('Invalid ticket ID in URL.'), 'load ticket details'));
+      setLoadingTicket(false);
+      return;
+    }
+
+    // Hydrate immediately from cached list slice if available for instant render,
+    // then fetch full canonical record by PK (includes internal_notes).
+    const cached = findCachedTicketById(ticketId);
+    if (cached) {
+      hydrateTicketState(cached);
+      setLoadingTicket(false);
+      setLoadError(null);
+      // Silently hydrate full single-row details (e.g., internal_notes) without blocking UI
+      customerTicketsService
+        .getTicketById(ticketId)
+        .then(fullData => {
+          if (isMountedRef.current && fullData) {
+            hydrateTicketState(fullData);
+          }
+        })
+        .catch(() => {
+          // Keep cached view usable even if background refresh fails
+        });
+      return;
+    }
+
+    setLoadingTicket(true);
+    setLoadError(null);
+    try {
+      const data = await customerTicketsService.getTicketById(ticketId);
+      if (!isMountedRef.current) return;
+      if (data) {
+        hydrateTicketState(data);
+      } else {
+        setLoadError(formatTicketError(new Error('Ticket not found.'), 'load ticket details'));
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const formatted = formatTicketError(err, 'load ticket details');
+      console.error('[TicketDetails] Failed to load ticket:', formatted, err);
+      setLoadError(formatted);
+    } finally {
+      if (isMountedRef.current) {
+        setLoadingTicket(false);
+      }
+    }
+  }, [findCachedTicketById, hydrateTicketState]);
+
   useEffect(() => {
+    isMountedRef.current = true;
     loadCategories();
     if (id) loadTicket(Number(id));
-  }, [id]);
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, [id, loadTicket]);
 
   // Compute available Issue Types (Defaults + Custom)
   const availableIssueTypes: string[] = [...DEFAULT_ISSUE_TYPES];
@@ -113,24 +188,6 @@ export const TicketDetails = () => {
       toast.error('Failed to delete ticket: ' + err.message);
     } finally {
       setIsSubmitting(false);
-    }
-  };
-
-  const loadTicket = async (ticketId: number) => {
-    const data = await customerTicketsService.getTicketById(ticketId);
-    if (data) {
-      setTicket(data);
-      setStatus(data.status);
-      setPlatform(data.platform || '');
-      setIssueType(data.issueType || DEFAULT_ISSUE_TYPES[0]);
-      setSubIssue(data.subIssue || '');
-      setPriority(data.priority || 'Low');
-      setAmount(data.amount !== undefined && data.amount !== null ? String(data.amount) : '');
-      setInternalNotes(data.internalNotes || '');
-      setResolutionNotes(data.resolutionNotes || '');
-      setQrImageUrl(data.qrImageUrl || null);
-      setPaymentProofUrl(data.paymentProofUrl || null);
-      setPaymentProofName(data.paymentProofName || null);
     }
   };
 
@@ -381,8 +438,32 @@ export const TicketDetails = () => {
     }
   };
 
+  if (loadingTicket && !ticket) {
+    return (
+      <div className="flex flex-col h-[50vh] items-center justify-center gap-3">
+        <Loader className="animate-spin text-primary" size={32} />
+        <p className="text-sm text-muted">Loading ticket details...</p>
+      </div>
+    );
+  }
+
+  if (loadError && !ticket) {
+    return (
+      <TicketLoadErrorState
+        error={loadError}
+        title="Unable to Load Ticket Details"
+        onRetry={() => id && loadTicket(Number(id))}
+        isRetrying={loadingTicket}
+      />
+    );
+  }
+
   if (!ticket) {
-    return <div className="p-8 text-center text-muted">Loading ticket...</div>;
+    return (
+      <div className="p-8 text-center text-muted">
+        Ticket not found.
+      </div>
+    );
   }
 
   return (
