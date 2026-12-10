@@ -13,7 +13,7 @@ interface BillFormProps {
 }
 
 export const BillForm = ({ bill, onClose, onSuccess, isInline, formId = "billForm" }: BillFormProps) => {
-  const { addBill, updateBill } = useBills();
+  const { addBill, updateBill } = useBills({ autoFetch: false });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

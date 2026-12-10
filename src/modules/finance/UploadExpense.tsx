@@ -12,7 +12,7 @@ interface UploadExpenseProps {
 }
 
 export const UploadExpense = ({ onClose }: UploadExpenseProps) => {
-  const { imports, expenses, fetchImports, uploadBatch, deleteBatch, isLoadingImports } = useExpenses();
+  const { imports, expenses, fetchImports, uploadBatch, deleteBatch, isLoadingImports } = useExpenses({ includeCategoryPaths: false });
   const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
   const [isParsing, setIsParsing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
