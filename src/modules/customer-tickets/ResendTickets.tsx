@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { 
   Search, 
   AlertCircle, 
@@ -16,30 +16,40 @@ import {
   PackageCheck, 
   Phone, 
   ShoppingBag, 
-  Plus,
-  FileText
+  FileText,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import type { CustomerTicket } from '../../types/customer-tickets';
-import { customerTicketsService, downloadFileBlob } from '../../services/customerTicketsService';
+import { customerTicketsService, DEFAULT_TICKETS_PAGE_SIZE, downloadFileBlob } from '../../services/customerTicketsService';
 import { DEFAULT_COURIER_PARTNERS } from '../../config/ticketConfig';
 import { DateRangePickerModal, DateRange } from '../../components/ui/DateRangePickerModal';
+import { useCustomerTickets } from '../../contexts/CustomerTicketsContext';
+import { TicketLoadErrorState } from '../../components/customer-tickets/TicketLoadErrorState';
 import toast from 'react-hot-toast';
+
+const PAGE_SIZE = DEFAULT_TICKETS_PAGE_SIZE;
 
 export const ResendTickets: React.FC = () => {
   const navigate = useNavigate();
 
-  // Data state
-  const [activeTickets, setActiveTickets] = useState<CustomerTicket[]>([]);
-  const [loading, setLoading] = useState(true);
+  // Independent section slice with server-side filtering & pagination
+  const { listSlices, loadTicketList, invalidateAndRefreshLoadedSections } = useCustomerTickets();
+  const slice = listSlices.resend;
+  const { tickets: paginatedTickets, totalCount, totalPages, isRefreshing, hasLoadedOnce, error } = slice;
 
-  // Filters state
-  const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [courierFilter, setCourierFilter] = useState('');
-  const [priorityFilter, setPriorityFilter] = useState('');
-  const [appliedDateRange, setAppliedDateRange] = useState<DateRange | null>(null);
+  const loading = (slice.loading || (!hasLoadedOnce && !error)) && !hasLoadedOnce;
+
+  // Filters state (hydrated from cached slice params so switching tabs preserves state with 0 extra queries)
+  const [searchTerm, setSearchTerm] = useState(slice.lastParams.search ?? '');
+  const [debouncedSearch, setDebouncedSearch] = useState(slice.lastParams.search ?? '');
+  const [statusFilter, setStatusFilter] = useState(slice.lastParams.status ?? '');
+  const [courierFilter, setCourierFilter] = useState(slice.lastParams.courierPartner ?? '');
+  const [priorityFilter, setPriorityFilter] = useState(slice.lastParams.priority ?? '');
+  const [appliedDateRange, setAppliedDateRange] = useState<DateRange | null>(slice.lastParams.dateRange ?? null);
   const [showDatePicker, setShowDatePicker] = useState(false);
+  const [currentPage, setCurrentPage] = useState(slice.lastParams.page ?? 1);
 
   // Delivered Confirmation Modal State
   const [deliveringTicket, setDeliveringTicket] = useState<CustomerTicket | null>(null);
@@ -50,79 +60,43 @@ export const ResendTickets: React.FC = () => {
   const [viewingTicket, setViewingTicket] = useState<CustomerTicket | null>(null);
   const [enlargedQrUrl, setEnlargedQrUrl] = useState<string | null>(null);
 
-  const loadTickets = async (range?: DateRange | null) => {
-    try {
-      setLoading(true);
-      const targetRange = range !== undefined ? range : appliedDateRange;
-      const active = await customerTicketsService.getResendTickets(targetRange);
-      setActiveTickets(active);
-    } catch (err: any) {
-      console.error('Failed to load resend tickets:', err);
-      toast.error('Failed to load resend product tickets.');
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    const trimmed = searchTerm.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
     }
-  };
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
 
   useEffect(() => {
-    loadTickets(appliedDateRange);
-    const handleUpdate = () => {
-      loadTickets(appliedDateRange);
-    };
-    window.addEventListener('customer_tickets_updated', handleUpdate);
-    return () => window.removeEventListener('customer_tickets_updated', handleUpdate);
-  }, [appliedDateRange]);
+    loadTicketList('resend', {
+      page: currentPage,
+      pageSize: PAGE_SIZE,
+      search: debouncedSearch,
+      status: statusFilter,
+      courierPartner: courierFilter,
+      priority: priorityFilter,
+      dateRange: appliedDateRange,
+    });
+  }, [loadTicketList, currentPage, debouncedSearch, statusFilter, courierFilter, priorityFilter, appliedDateRange]);
 
-  const handleApplyDateRange = async (newRange: DateRange) => {
-    try {
-      await loadTickets(newRange);
-      setAppliedDateRange(newRange);
-      setShowDatePicker(false);
-      toast.success(`Date filter applied: ${newRange.label || 'Custom Range'}`);
-    } catch (err: any) {
-      toast.error('Failed to apply date filter');
-      throw err;
-    }
+  const handleApplyDateRange = (newRange: DateRange) => {
+    setCurrentPage(1);
+    setAppliedDateRange(newRange);
+    setShowDatePicker(false);
+    toast.success(`Date filter applied: ${newRange.label || 'Custom Range'}`);
   };
 
-  const handleClearDateRange = async () => {
-    await loadTickets(null);
+  const handleClearDateRange = () => {
+    setCurrentPage(1);
     setAppliedDateRange(null);
   };
 
-  // Filter logic
-  const safeStr = (val: any): string => (val ?? '').toString().toLowerCase().trim();
-
-  const filteredTickets = activeTickets.filter(ticket => {
-    const q = searchTerm.toLowerCase().trim();
-    const matchesSearch = !q || (
-      safeStr(ticket.ticketId).includes(q) ||
-      safeStr(ticket.customerName).includes(q) ||
-      safeStr(ticket.orderId).includes(q) ||
-      safeStr(ticket.awbNumber).includes(q) ||
-      safeStr(ticket.phoneNumber).includes(q) ||
-      safeStr(ticket.courierPartner).includes(q) ||
-      safeStr(ticket.platform).includes(q) ||
-      safeStr(ticket.subIssue).includes(q) ||
-      safeStr(ticket.issueType).includes(q) ||
-      safeStr(ticket.state).includes(q) ||
-      safeStr(ticket.city).includes(q)
-    );
-
-    const matchesStatus = statusFilter ? ticket.status === statusFilter : true;
-    const matchesCourier = courierFilter ? ticket.courierPartner === courierFilter : true;
-    const matchesPriority = priorityFilter ? ticket.priority === priorityFilter : true;
-
-    let matchesDate = true;
-    if (appliedDateRange && appliedDateRange.startDate) {
-      const ticketTime = new Date(ticket.createdAt).getTime();
-      const startTime = appliedDateRange.startDate.getTime();
-      const endTime = appliedDateRange.endDate ? appliedDateRange.endDate.getTime() : startTime;
-      matchesDate = ticketTime >= startTime && ticketTime <= endTime;
-    }
-
-    return matchesSearch && matchesStatus && matchesCourier && matchesPriority && matchesDate;
-  });
+  const effectivePage = slice.page || currentPage;
 
   // Helpers
   const formatAmount = (val?: number | null) => {
@@ -203,7 +177,7 @@ export const ResendTickets: React.FC = () => {
 
       toast.success(`Ticket ${deliveringTicket.ticketId} marked as Delivered!`, { id: 'delivered-toast' });
       setDeliveringTicket(null);
-      await loadTickets();
+      await invalidateAndRefreshLoadedSections({ silent: false });
     } catch (err: any) {
       console.error('Failed to mark delivered:', err);
       toast.error('Failed to update ticket: ' + (err.message || 'Unknown error'), { id: 'delivered-toast' });
@@ -226,17 +200,39 @@ export const ResendTickets: React.FC = () => {
   return (
     <div className="space-y-6 animate-in fade-in duration-300">
       {/* Top Header */}
-      <div>
-        <div className="flex items-center gap-2.5">
-          <h1 className="text-2xl font-bold text-white tracking-tight">Resend Products</h1>
-          <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30">
-            Resolution: Resend Product
-          </span>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-2xl font-bold text-white tracking-tight">Resend Products</h1>
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30">
+              Resolution: Resend Product
+            </span>
+          </div>
+          <p className="text-muted text-sm mt-1">
+            Track and dispatch replacement shipments for all tickets requiring product resend.
+          </p>
         </div>
-        <p className="text-muted text-sm mt-1">
-          Track and dispatch replacement shipments for all tickets requiring product resend.
-        </p>
+
+        <button
+          type="button"
+          onClick={() => loadTicketList('resend', slice.lastParams, { force: true })}
+          disabled={loading || isRefreshing}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-card border border-border text-sm font-medium text-muted hover:text-white hover:border-primary/40 transition-colors cursor-pointer disabled:opacity-60 self-start sm:self-auto"
+          title="Refresh resend products queue"
+        >
+          <RefreshCw size={15} className={(loading || isRefreshing) ? 'animate-spin text-primary' : ''} />
+          <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+        </button>
       </div>
+
+      {error && hasLoadedOnce && (
+        <TicketLoadErrorState
+          error={error}
+          compact
+          onRetry={() => loadTicketList('resend', slice.lastParams, { force: true })}
+          isRetrying={isRefreshing}
+        />
+      )}
 
       {/* Search and Filters Bar */}
       <Card className="p-4 flex flex-col lg:flex-row gap-4">
@@ -246,7 +242,10 @@ export const ResendTickets: React.FC = () => {
             type="text"
             placeholder="Search by Name, Order ID, AWB, Phone, Courier..."
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => {
+              setCurrentPage(1);
+              setSearchTerm(e.target.value);
+            }}
             className="w-full bg-background border border-border rounded-xl pl-10 pr-4 py-2 text-white text-sm focus:border-primary outline-none"
           />
         </div>
@@ -255,7 +254,10 @@ export const ResendTickets: React.FC = () => {
           {/* Status Filter */}
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => {
+              setCurrentPage(1);
+              setStatusFilter(e.target.value);
+            }}
             className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none"
           >
             <option value="">All Statuses</option>
@@ -270,7 +272,10 @@ export const ResendTickets: React.FC = () => {
           {/* Courier Filter */}
           <select
             value={courierFilter}
-            onChange={(e) => setCourierFilter(e.target.value)}
+            onChange={(e) => {
+              setCurrentPage(1);
+              setCourierFilter(e.target.value);
+            }}
             className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none"
           >
             <option value="">All Couriers</option>
@@ -282,7 +287,10 @@ export const ResendTickets: React.FC = () => {
           {/* Priority Filter */}
           <select
             value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
+            onChange={(e) => {
+              setCurrentPage(1);
+              setPriorityFilter(e.target.value);
+            }}
             className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none"
           >
             <option value="">All Priorities</option>
@@ -336,18 +344,28 @@ export const ResendTickets: React.FC = () => {
             <RefreshCw size={36} className="animate-spin text-primary mb-3" />
             <p className="text-sm">Loading resend products queue...</p>
           </Card>
-        ) : filteredTickets.length === 0 ? (
+        ) : error && !hasLoadedOnce ? (
+          <TicketLoadErrorState
+            error={error}
+            title="Unable to Load Resend Products"
+            onRetry={() => loadTicketList('resend', slice.lastParams, { force: true })}
+            isRetrying={loading || isRefreshing}
+          />
+        ) : paginatedTickets.length === 0 ? (
           <Card className="p-12 text-center flex flex-col items-center text-muted">
             <PackageCheck size={48} className="mb-4 opacity-40 text-amber-400" />
             <h3 className="text-lg font-bold text-white mb-1">
-              No Active Resend Product Tickets
+              {searchTerm || statusFilter || courierFilter || priorityFilter || appliedDateRange
+                ? 'No Resend Tickets Match Your Filters'
+                : 'No Active Resend Product Tickets'}
             </h3>
             <p className="text-sm max-w-md">
               Tickets with Resolution Required set to &quot;Resend Product&quot; will automatically appear here until marked as Delivered.
             </p>
           </Card>
         ) : (
-          filteredTickets.map(ticket => (
+          <>
+            {paginatedTickets.map(ticket => (
             <Card 
               key={ticket.id} 
               className="p-5 hover:border-amber-500/40 transition-colors"
@@ -491,7 +509,34 @@ export const ResendTickets: React.FC = () => {
                 </div>
               </div>
             </Card>
-          ))
+          ))}
+            {totalPages > 1 && (
+              <div className="flex items-center justify-between pt-2 text-xs text-muted">
+                <span>
+                  Showing {(effectivePage - 1) * PAGE_SIZE + 1}–{Math.min(effectivePage * PAGE_SIZE, totalCount)} of {totalCount} tickets
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={effectivePage <= 1 || isRefreshing}
+                    onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-card border border-border text-white hover:border-primary/50 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft size={14} /> Previous
+                  </button>
+                  <span className="px-2 font-medium text-white">Page {effectivePage} / {totalPages}</span>
+                  <button
+                    type="button"
+                    disabled={effectivePage >= totalPages || isRefreshing}
+                    onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-card border border-border text-white hover:border-primary/50 disabled:opacity-40 cursor-pointer"
+                  >
+                    Next <ChevronRight size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
 
