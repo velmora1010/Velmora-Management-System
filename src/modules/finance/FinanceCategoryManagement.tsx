@@ -1,9 +1,10 @@
-import { useState, useMemo } from 'react';
-import { Trash2, Edit2, Search, X, ChevronRight, ChevronLeft, Plus, Folder, Briefcase, Tags, Layers, Component } from 'lucide-react';
+import { useState, useMemo, useRef } from 'react';
+import { Trash2, Edit2, Search, X, ChevronRight, ChevronLeft, Plus, Folder, Briefcase, Tags, Layers, Component, Download, Loader2 } from 'lucide-react';
 import { useFinanceCategories, type FinanceCategoryRow } from '../../hooks/finance/useFinanceCategories';
 import { ConfirmModal } from '../../components/ui/ConfirmModal';
 import toast from 'react-hot-toast';
 import { searchCategoryPaths, type CategorySearchResult } from './services/categorySearchUtils';
+import { exportFinanceCategoriesToExcel } from './services/categoryExcelExportUtils';
 
 export const FinanceCategoryManagement = () => {
   const {
@@ -24,6 +25,10 @@ export const FinanceCategoryManagement = () => {
   // Search state
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+
+  // Excel export state
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const isExportingRef = useRef<boolean>(false);
 
   // Add Mode State
   const [addingTo, setAddingTo] = useState<1 | 2 | 3 | 4 | 5 | null>(null);
@@ -381,6 +386,31 @@ export const FinanceCategoryManagement = () => {
           >
             <Search size={16} />
             <span>Search</span>
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              if (isExportingRef.current) return;
+              isExportingRef.current = true;
+              setIsExporting(true);
+              try {
+                const { rowCount, filename } = await exportFinanceCategoriesToExcel();
+                toast.success(`Exported ${rowCount} category ${rowCount === 1 ? 'path' : 'paths'} to ${filename}`);
+              } catch (err) {
+                console.error('Failed to export finance categories to Excel:', err);
+                const msg = err instanceof Error ? err.message : 'Failed to export finance categories to Excel.';
+                toast.error(msg);
+              } finally {
+                isExportingRef.current = false;
+                setIsExporting(false);
+              }
+            }}
+            disabled={isExporting}
+            aria-label="Download Finance Categories Excel"
+            className="flex items-center gap-2 bg-card border border-border/50 text-main px-3.5 py-2 rounded-xl text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isExporting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
+            <span>{isExporting ? 'Exporting...' : 'Download Excel'}</span>
           </button>
           <button onClick={() => fetchCategories()} className="flex items-center gap-2 bg-card border border-border/50 text-main px-4 py-2 rounded-xl text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-colors">
             Refresh Data
