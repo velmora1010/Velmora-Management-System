@@ -64,7 +64,7 @@ export const ExpenseCardEditor = ({
     saveExpenseWithCategories,
     resetExpenseToUncategorized,
     refreshExpenseById
-  } = useExpenses();
+  } = useExpenses({ includeCategoryPaths: false, autoFetch: false });
   const { role, isEnabled } = useRBAC();
   const isExactAdmin = role === 'Admin' && isEnabled;
   const isImported = Boolean(expense.import_batch_id);

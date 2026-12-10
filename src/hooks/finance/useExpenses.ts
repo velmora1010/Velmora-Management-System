@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useEffect, useCallback, useContext, useSyncExternalStore } from 'react';
 import { supabase } from '../../lib/supabase';
+import { AuthContext } from '../../contexts/AuthContext';
 import { SUPABASE_TABLES } from '../../config/supabaseTables';
 import { logActivity } from '../../services/activityService';
 import {
@@ -18,6 +19,9 @@ import {
 import {
   handleStaleVersionRpcOutcome,
 } from '../../modules/finance/services/expenseVersionController';
+import {
+  sharedExpenseStore,
+} from '../../modules/finance/services/financeSharedStore';
 
 export interface ExpenseInsertFailure {
   sequence?: number;
@@ -523,102 +527,119 @@ export async function executeUploadBatch(
   }
 }
 
-export const useExpenses = () => {
-  const [expenses, setExpenses] = useState<FinanceExpense[]>([]);
-  const [imports, setImports] = useState<ExpenseImport[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isLoadingImports, setIsLoadingImports] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [pathError, setPathError] = useState<string | null>(null);
+export interface UseExpensesOptions {
+  includeCategoryPaths?: boolean;
+  autoFetch?: boolean;
+}
 
-  const fetchExpenses = useCallback(async () => {
-    setError(null);
-    setPathError(null);
-    try {
-      console.log('Loading', SUPABASE_TABLES.expenses, '...');
-      let data: any[] = [];
-      try {
-        data = await fetchAllPaginated((from, to) =>
-          supabase
-            .from(SUPABASE_TABLES.expenses)
-            .select('*')
-            .eq('status', 'active')
-            .order('transaction_date', { ascending: false })
-            .order('id', { ascending: false })
-            .range(from, to)
-        );
-      } catch (fetchErr: any) {
-        // Fallback if status column doesn't exist
-        if (fetchErr?.code === '42703') {
-          data = await fetchAllPaginated((from, to) =>
-            supabase
-              .from(SUPABASE_TABLES.expenses)
-              .select('*')
-              .order('transaction_date', { ascending: false })
-              .order('id', { ascending: false })
-              .range(from, to)
-          );
-        } else {
-          console.error('expenses_row fetch error:', fetchErr?.message);
-          throw fetchErr;
-        }
-      }
-
-      console.log('Loaded table:', SUPABASE_TABLES.expenses, data.length);
-
-      const activeExpenses = data.filter(e => e.status !== 'archived');
-      const expenseIds = activeExpenses
-        .map(e => e.id)
-        .filter((id): id is string => id != null);
-
-      let pathRows: ExpenseCategoryPath[] = [];
-      let hasPathLoadError = false;
-
-      if (expenseIds.length > 0) {
-        try {
-          pathRows = (await fetchInChunks(
-            expenseIds,
-            DEFAULT_IN_CHUNK_SIZE,
-            (chunkIds, from, to) =>
-              supabase
-                .from(SUPABASE_TABLES.expenseCategoryPaths)
-                .select('*')
-                .in('expense_id', chunkIds)
-                .order('expense_id', { ascending: true })
-                .order('sort_order', { ascending: true })
-                .order('id', { ascending: true })
-                .range(from, to)
-          )) as ExpenseCategoryPath[];
-        } catch (pathsFetchError: any) {
-          hasPathLoadError = true;
-          console.error('expense_category_paths fetch error:', pathsFetchError?.message);
-          setPathError(`Failed to load multi-category paths: ${pathsFetchError?.message || 'Unknown error'}`);
-        }
-      }
-
-      setExpenses(attachCategoryPathsToExpenses(activeExpenses, pathRows, hasPathLoadError));
-    } catch (e: unknown) {
-      console.error('Failed to load expenses:', e);
-      if (e instanceof Error) {
-        setError(e.message);
-      } else {
-        setError('Failed to load expenses');
-      }
-    } finally {
-      setIsLoading(false);
+const fetchActiveExpensesFromDb = async (): Promise<FinanceExpense[]> => {
+  console.log('Loading', SUPABASE_TABLES.expenses, '...');
+  let data: any[] = [];
+  try {
+    data = await fetchAllPaginated((from, to) =>
+      supabase
+        .from(SUPABASE_TABLES.expenses)
+        .select('*')
+        .eq('status', 'active')
+        .order('transaction_date', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to)
+    );
+  } catch (fetchErr: any) {
+    // Fallback if status column doesn't exist
+    if (fetchErr?.code === '42703') {
+      data = await fetchAllPaginated((from, to) =>
+        supabase
+          .from(SUPABASE_TABLES.expenses)
+          .select('*')
+          .order('transaction_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to)
+      );
+    } else {
+      console.error('expenses_row fetch error:', fetchErr?.message);
+      throw fetchErr;
     }
-  }, []);
+  }
+  console.log('Loaded table:', SUPABASE_TABLES.expenses, data.length);
+  return data.filter(e => e.status !== 'archived');
+};
+
+const fetchExpenseCategoryPathsFromDb = async (expenseIds: string[]): Promise<ExpenseCategoryPath[]> => {
+  return (await fetchInChunks(
+    expenseIds,
+    DEFAULT_IN_CHUNK_SIZE,
+    (chunkIds, from, to) =>
+      supabase
+        .from(SUPABASE_TABLES.expenseCategoryPaths)
+        .select('*')
+        .in('expense_id', chunkIds)
+        .order('expense_id', { ascending: true })
+        .order('sort_order', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to)
+  )) as ExpenseCategoryPath[];
+};
+
+const fetchExpenseImportsFromDb = async (): Promise<ExpenseImport[]> => {
+  const { data, error: fetchError } = await supabase
+    .from('expense_imports')
+    .select('*')
+    .neq('status', 'archived')
+    .order('imported_at', { ascending: false });
+
+  if (fetchError) {
+    const retry = await supabase
+      .from('expense_imports')
+      .select('*')
+      .order('imported_at', { ascending: false });
+    if (retry.error) throw retry.error;
+    return (retry.data || []).filter((i: any) => i.status !== 'archived');
+  }
+  return (data || []).filter((i: any) => i.status !== 'archived');
+};
+
+export const useExpenses = (options: UseExpensesOptions = {}) => {
+  const includeCategoryPaths = options.includeCategoryPaths ?? true;
+  const autoFetch = options.autoFetch ?? true;
+
+  const auth = useContext(AuthContext);
+  const authUserId = auth?.user?.id ?? null;
+
+  const snapshot = useSyncExternalStore(
+    sharedExpenseStore.subscribe,
+    sharedExpenseStore.getSnapshot,
+    sharedExpenseStore.getSnapshot
+  );
+
+  const expenses = snapshot.expenses;
+  const imports = snapshot.imports;
+  const isLoading = snapshot.isLoading || (autoFetch && !snapshot.expensesLoaded && !snapshot.error);
+  const isLoadingImports = snapshot.isLoadingImports;
+  const error = snapshot.error;
+  const pathError = snapshot.pathError;
+
+  const setExpenses = sharedExpenseStore.updateExpenses;
+  const setPathError = sharedExpenseStore.setPathError;
+
+  const fetchExpenses = useCallback(async (force: boolean = false) => {
+    await sharedExpenseStore.loadExpenses(
+      {
+        fetchActiveExpenses: fetchActiveExpensesFromDb,
+        fetchCategoryPathsForIds: fetchExpenseCategoryPathsFromDb,
+      },
+      { includeCategoryPaths, force }
+    );
+  }, [includeCategoryPaths]);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      fetchExpenses();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [fetchExpenses]);
+    sharedExpenseStore.syncAuthUser(authUserId);
+    if (!autoFetch) return;
+    void fetchExpenses(false);
+  }, [authUserId, autoFetch, fetchExpenses]);
 
   const refreshExpenses = useCallback(async () => {
-    setIsLoading(true);
-    await fetchExpenses();
+    await fetchExpenses(true);
   }, [fetchExpenses]);
 
   const addExpense = async (expenseData: FinanceExpense) => {
@@ -943,37 +964,20 @@ export const useExpenses = () => {
     }
   };
 
-  const fetchImports = useCallback(async () => {
-    setIsLoadingImports(true);
+  const fetchImports = useCallback(async (force: boolean = true) => {
     try {
-      const { data, error: fetchError } = await supabase
-        .from('expense_imports')
-        .select('*')
-        .neq('status', 'archived')
-        .order('imported_at', { ascending: false });
-
-      if (fetchError) {
-        const retry = await supabase
-          .from('expense_imports')
-          .select('*')
-          .order('imported_at', { ascending: false });
-        if (retry.error) throw retry.error;
-        const activeOnly = (retry.data || []).filter((i: any) => i.status !== 'archived');
-        setImports(activeOnly);
-      } else {
-        const activeOnly = (data || []).filter((i: any) => i.status !== 'archived');
-        setImports(activeOnly);
-      }
+      await sharedExpenseStore.loadImports(fetchExpenseImportsFromDb, force);
     } catch (e: unknown) {
       console.error('Failed to load expense imports:', e);
-    } finally {
-      setIsLoadingImports(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchImports();
-  }, [fetchImports]);
+    if (!autoFetch) return;
+    void sharedExpenseStore.loadImports(fetchExpenseImportsFromDb, false).catch((e: unknown) => {
+      console.error('Failed to load expense imports:', e);
+    });
+  }, [authUserId, autoFetch]);
 
   const uploadBatch = async (
     file_name: string,
@@ -993,8 +997,8 @@ export const useExpenses = () => {
       document_type
     );
     if (res.batch_id) {
-      await fetchImports();
-      await fetchExpenses();
+      await fetchImports(true);
+      await fetchExpenses(true);
     }
     return res;
   };
@@ -1019,8 +1023,8 @@ export const useExpenses = () => {
         console.warn('Could not archive associated expenses:', deleteExpError);
       }
 
-      await fetchImports();
-      await fetchExpenses();
+      await fetchImports(true);
+      await fetchExpenses(true);
       return { success: true };
     } catch (e: unknown) {
       console.error('Failed to delete/archive batch:', e);

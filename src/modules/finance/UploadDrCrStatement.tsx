@@ -86,7 +86,7 @@ export const UploadDrCrStatement = ({ onClose }: UploadDrCrStatementProps) => {
     uploadBatch: uploadExpenseBatch,
     deleteBatch: deleteExpenseBatch,
     isLoadingImports: isLoadingExpenseImports
-  } = useExpenses();
+  } = useExpenses({ includeCategoryPaths: false });
   const {
     credits,
     imports: creditImports,

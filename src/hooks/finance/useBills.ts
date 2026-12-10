@@ -1,7 +1,9 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useEffect, useCallback, useContext, useSyncExternalStore } from 'react';
 import { supabase } from '../../lib/supabase';
+import { AuthContext } from '../../contexts/AuthContext';
 import { SUPABASE_TABLES } from '../../config/supabaseTables';
 import { logActivity } from '../../services/activityService';
+import { sharedBillStore } from '../../modules/finance/services/financeSharedStore';
 
 export interface FinanceBill {
   id?: string;
@@ -23,64 +25,66 @@ export interface FinanceBill {
   created_at?: string;
 }
 
-export const useBills = () => {
-  const [bills, setBills] = useState<FinanceBill[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+export interface UseBillsOptions {
+  autoFetch?: boolean;
+}
 
-  const fetchBills = useCallback(async () => {
-    setError(null);
-    try {
-      console.log('Loading', SUPABASE_TABLES.financeBills, '...');
-      let { data: fetchResult, error: fetchError } = await supabase
-        .from(SUPABASE_TABLES.financeBills)
-        .select('*')
-        .eq('status', 'active')
-        .order('created_at', { ascending: false });
+const fetchBillsFromDb = async (): Promise<FinanceBill[]> => {
+  console.log('Loading', SUPABASE_TABLES.financeBills, '...');
+  let { data: fetchResult, error: fetchError } = await supabase
+    .from(SUPABASE_TABLES.financeBills)
+    .select('*')
+    .eq('status', 'active')
+    .order('created_at', { ascending: false });
 
-      // Fallback if status column doesn't exist
-      if (fetchError && fetchError.code === '42703') {
-        const retry = await supabase
-          .from(SUPABASE_TABLES.financeBills)
-          .select('*')
-          .order('created_at', { ascending: false });
-        fetchResult = retry.data;
-        fetchError = retry.error;
-      }
+  // Fallback if status column doesn't exist
+  if (fetchError && fetchError.code === '42703') {
+    const retry = await supabase
+      .from(SUPABASE_TABLES.financeBills)
+      .select('*')
+      .order('created_at', { ascending: false });
+    fetchResult = retry.data;
+    fetchError = retry.error;
+  }
 
-      let data = fetchResult;
-      console.log("Loaded table:", SUPABASE_TABLES.financeBills, data?.length, fetchError);
+  console.log('Loaded table:', SUPABASE_TABLES.financeBills, fetchResult?.length, fetchError);
 
-      if (fetchError) {
-        console.error('finance_bills_rows fetch error:', fetchError.message);
-        throw fetchError;
-      }
-      
-      // Filter out archived manually just in case
-      const activeBills = (data || []).filter(b => b.status !== 'archived');
-      setBills(activeBills);
-    } catch (e: unknown) {
-      console.error('Failed to load bills:', e);
-      if (e instanceof Error) {
-        setError(e.message);
-      } else {
-        setError('Failed to load bills');
-      }
-    } finally {
-      setIsLoading(false);
-    }
+  if (fetchError) {
+    console.error('finance_bills_rows fetch error:', fetchError.message);
+    throw fetchError;
+  }
+
+  return (fetchResult || []).filter(b => b.status !== 'archived');
+};
+
+export const useBills = (options: UseBillsOptions = {}) => {
+  const autoFetch = options.autoFetch ?? true;
+  const auth = useContext(AuthContext);
+  const authUserId = auth?.user?.id ?? null;
+
+  const snapshot = useSyncExternalStore(
+    sharedBillStore.subscribe,
+    sharedBillStore.getSnapshot,
+    sharedBillStore.getSnapshot
+  );
+
+  const bills = snapshot.bills;
+  const isLoading = snapshot.isLoading || (autoFetch && !snapshot.billsLoaded && !snapshot.error);
+  const error = snapshot.error;
+  const setBills = sharedBillStore.updateBills;
+
+  const fetchBills = useCallback(async (force: boolean = false) => {
+    await sharedBillStore.loadBills(fetchBillsFromDb, force);
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      fetchBills();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [fetchBills]);
+    sharedBillStore.syncAuthUser(authUserId);
+    if (!autoFetch) return;
+    void fetchBills(false);
+  }, [authUserId, autoFetch, fetchBills]);
 
   const refreshBills = useCallback(async () => {
-    setIsLoading(true);
-    await fetchBills();
+    await fetchBills(true);
   }, [fetchBills]);
 
   const addBill = async (billData: FinanceBill) => {

@@ -11,7 +11,7 @@ interface BillCardEditorProps {
 }
 
 export const BillCardEditor = ({ bill, formId, onClose, onSuccess }: BillCardEditorProps) => {
-  const { updateBill } = useBills();
+  const { updateBill } = useBills({ autoFetch: false });
   const [error, setError] = useState<string | null>(null);
 
   // Form State

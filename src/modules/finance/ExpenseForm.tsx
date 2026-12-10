@@ -31,7 +31,7 @@ export const ExpenseForm = ({ expense, onClose, onSuccess, isInline, formId = "e
     saveExpenseWithCategories,
     resetExpenseToUncategorized,
     refreshExpenseById
-  } = useExpenses();
+  } = useExpenses({ includeCategoryPaths: false, autoFetch: false });
   const { role, isEnabled } = useRBAC();
   const isEditMode = Boolean(expense?.id);
   const isExactAdmin = role === 'Admin' && isEnabled;
