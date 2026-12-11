@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
+import toast from 'react-hot-toast';
 import {
   PieChart,
   Pie,
@@ -29,10 +30,13 @@ import {
   CheckCircle2,
   AlertTriangle,
   CreditCard as CreditCardIcon,
-  Package
+  Package,
+  Download,
+  Loader2
 } from 'lucide-react';
 import type { FinanceCredit } from '../../hooks/finance/useCredits';
 import { useCreditAnalytics } from '../../hooks/finance/useCreditAnalytics';
+import { exportCreditAnalyticsToExcel } from './services/creditAnalyticsExcelExportUtils';
 
 interface CreditAnalyticsProps {
   credits: FinanceCredit[];
@@ -300,6 +304,8 @@ export const CreditAnalytics = ({ credits, onRefresh, isRefreshing }: CreditAnal
   const [selectedSub2, setSelectedSub2] = useState<string | null>(null);
 
   const [isDatePickerOpen, setIsDatePickerOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const isExportingRef = useRef(false);
   const [appliedRange, setAppliedRange] = useState<{ from: Date | null; to: Date | null }>({ from: null, to: null });
   const [tempRange, setTempRange] = useState<{ from: Date | null; to: Date | null }>({ from: null, to: null });
   const [viewDate, setViewDate] = useState(new Date());
@@ -476,6 +482,41 @@ export const CreditAnalytics = ({ credits, onRefresh, isRefreshing }: CreditAnal
           >
             <RefreshCw size={14} className={isRefreshing ? "animate-spin" : ""} />
             {isRefreshing ? 'Refreshing...' : 'Refresh Data'}
+          </button>
+
+          <button
+            type="button"
+            disabled={isExporting}
+            onClick={async () => {
+              if (isExportingRef.current) return;
+              isExportingRef.current = true;
+              setIsExporting(true);
+              try {
+                const { rowCount, filename } = await exportCreditAnalyticsToExcel({
+                  credits,
+                  appliedRange,
+                  drilldown: {
+                    selectedMain,
+                    selectedSub1,
+                    selectedSub2,
+                  },
+                  dateRangeLabel: getAppliedRangeText(),
+                });
+                toast.success(`Exported ${rowCount} credit ${rowCount === 1 ? 'record' : 'records'} to ${filename}`);
+              } catch (err) {
+                console.error('Failed to export Credit Analytics to Excel:', err);
+                const msg = err instanceof Error ? err.message : 'Failed to export Credit Analytics to Excel.';
+                toast.error(msg);
+              } finally {
+                isExportingRef.current = false;
+                setIsExporting(false);
+              }
+            }}
+            aria-label="Download Credit Analytics Excel"
+            className="flex items-center gap-2 px-3.5 py-2 bg-slate-800/80 border border-slate-700/80 rounded-xl text-xs font-semibold text-slate-200 hover:bg-slate-700/80 hover:border-purple-500/50 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isExporting ? <Loader2 size={14} className="animate-spin text-purple-400" /> : <Download size={14} className="text-purple-400" />}
+            <span>{isExporting ? 'Exporting...' : 'Download Excel'}</span>
           </button>
 
           <div className="relative">
