@@ -7,6 +7,7 @@ import {
 import type { NormalizedTransaction } from '../../../utils/documentPipeline/types';
 import { ExpenseRuleEngine } from '../../../utils/rules/ExpenseRuleEngine';
 import { CreditRuleEngine } from '../../../utils/rules/CreditRuleEngine';
+import { normalizePathLevel5Values } from './expenseCategoryPathUtils';
 
 export type RowSaveState = 'pending' | 'saved' | 'failed';
 
@@ -497,8 +498,13 @@ export function mapCreditRowsToCredits(
       main_category: ruled.main_category || 'Uncategorized',
       sub_category1: ruled.sub_category1 || null,
       sub_category2: ruled.sub_category2 || null,
+      sub_category3: ruled.sub_category3 || null,
+      sub_category3_values: normalizePathLevel5Values(ruled.sub_category3_values),
       payment_mode: ruled.payment_mode || 'Bank Transfer',
-      bank_account: null
+      bank_account: null,
+      manually_edited: false,
+      categorization_source: ruled.matchedRuleId ? 'auto_rule' : 'unassigned',
+      matched_rule_id: ruled.matchedRuleId ?? null
     };
   });
 }

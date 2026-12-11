@@ -91,6 +91,9 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
     const payload = {
       ...formData,
       ...categoryPayload,
+      manually_edited: true,
+      categorization_source: 'manual' as const,
+      matched_rule_id: null,
     };
 
     try {
