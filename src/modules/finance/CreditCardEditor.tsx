@@ -1,6 +1,13 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState } from 'react';
 import { useCredits, type FinanceCredit } from '../../hooks/finance/useCredits';
 import { supabase } from '../../lib/supabase';
+import { CategoryPathSelector, validateCategoryPathHierarchy } from './components/CategoryPathSelector';
+import { type ExpenseCategoryPath, normalizePathLevel5Values } from './services/expenseCategoryPathUtils';
+import {
+  isSameCreditRuleMapping,
+  serializeCreditCategoryPath,
+  toCreditCategoryPathState,
+} from './services/creditCategoryUtils';
 import toast from 'react-hot-toast';
 
 interface CreditCardEditorProps {
@@ -45,72 +52,10 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
     notes: credit.notes || '',
   });
 
-  // Hierarchy State
-  const [selectedMain, setSelectedMain] = useState(credit.main_category || '');
-  const [selectedSub1, setSelectedSub1] = useState(credit.sub_category1 || '');
-  const [selectedSub2, setSelectedSub2] = useState(credit.sub_category2 || '');
-
-  // Options State
-  const [mainOptions, setMainOptions] = useState<string[]>([]);
-  const [sub1Options, setSub1Options] = useState<string[]>([]);
-  const [sub2Options, setSub2Options] = useState<string[]>([]);
-  const [isLoadingLevels, setIsLoadingLevels] = useState(true);
-
-  // Reusable Loader
-  const loadOptions = useCallback(async (
-    targetCol: string,
-    filters: Record<string, string> = {}
-  ): Promise<string[]> => {
-    try {
-      let query = supabase.from('finance_categories_rows').select(targetCol).eq('status', 'active');
-      for (const [key, val] of Object.entries(filters)) {
-        if (val) query = query.eq(key, val);
-      }
-      const { data, error: err } = await query;
-      if (err) throw err;
-      if (!data) return [];
-
-      const values = data.map((row: any) => row[targetCol]).filter(Boolean);
-      return Array.from(new Set(values)) as string[];
-    } catch (err) {
-      console.error(`Failed to load ${targetCol} options:`, err);
-      return [];
-    }
-  }, []);
-
-  // Preload & Cascade Fetching
-  useEffect(() => {
-    let mounted = true;
-    const preload = async () => {
-      setIsLoadingLevels(true);
-
-      const pMain = loadOptions('main');
-      const pSub1 = selectedMain ? loadOptions('sub1', { main: selectedMain }) : Promise.resolve([]);
-      const pSub2 = selectedMain && selectedSub1 ? loadOptions('sub2', { main: selectedMain, sub1: selectedSub1 }) : Promise.resolve([]);
-
-      const [m, s1, s2] = await Promise.all([pMain, pSub1, pSub2]);
-
-      if (mounted) {
-        setMainOptions(m);
-        setSub1Options(s1);
-        setSub2Options(s2);
-        setIsLoadingLevels(false);
-      }
-    };
-    preload();
-    return () => { mounted = false; };
-  }, [loadOptions, selectedMain, selectedSub1]);
-
-  const handleMainChange = (val: string) => {
-    setSelectedMain(val);
-    setSelectedSub1('');
-    setSelectedSub2('');
-  };
-
-  const handleSub1Change = (val: string) => {
-    setSelectedSub1(val);
-    setSelectedSub2('');
-  };
+  // Hierarchy State (5-level single path)
+  const [categoryPath, setCategoryPath] = useState<ExpenseCategoryPath>(() =>
+    toCreditCategoryPathState(credit)
+  );
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
@@ -127,6 +72,14 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
       return;
     }
 
+    if (categoryPath.main_category.trim()) {
+      const check = validateCategoryPathHierarchy(categoryPath);
+      if (!check.valid) {
+        setError(check.error || 'Please select a valid category hierarchy.');
+        return;
+      }
+    }
+
     if (saveAsRule && !ruleKeyword.trim()) {
       setError('Please specify a keyword for the automation rule.');
       return;
@@ -134,11 +87,10 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
 
     setError(null);
 
+    const categoryPayload = serializeCreditCategoryPath(categoryPath, credit.main_category);
     const payload = {
       ...formData,
-      main_category: selectedMain || null,
-      sub_category1: selectedSub1 || null,
-      sub_category2: selectedSub2 || null,
+      ...categoryPayload,
     };
 
     try {
@@ -158,11 +110,10 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
           toast.error('Credit updated, but rule creation failed (Database Error).');
         } else if (existingRules && existingRules.length > 0) {
           const existing = existingRules[0];
-          const isSameMapping =
-            existing.main_category === selectedMain &&
-            (existing.sub_category1 || '') === (selectedSub1 || '') &&
-            (existing.sub_category2 || '') === (selectedSub2 || '') &&
-            (existing.source || '') === (formData.source || '');
+          const isSameMapping = isSameCreditRuleMapping(existing, {
+            ...categoryPayload,
+            source: formData.source || null,
+          });
 
           if (isSameMapping) {
             toast.success('Credit updated. (Automation rule already exists)');
@@ -174,9 +125,11 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
             .from('credit_rules')
             .insert([{
               keyword: kw,
-              main_category: selectedMain || null,
-              sub_category1: selectedSub1 || null,
-              sub_category2: selectedSub2 || null,
+              main_category: categoryPayload.main_category,
+              sub_category1: categoryPayload.sub_category1,
+              sub_category2: categoryPayload.sub_category2,
+              sub_category3: categoryPayload.sub_category3,
+              sub_category3_values: normalizePathLevel5Values(categoryPayload.sub_category3_values),
               source: formData.source || null,
               payment_mode: formData.payment_mode || null,
               priority: 50,
@@ -184,7 +137,10 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
             }]);
 
           if (insertErr) {
-            toast.error(`Credit updated, but rule creation failed: ${insertErr.message}`);
+            const msg = insertErr.code === '23505'
+              ? `A credit rule for keyword "${kw}" already exists.`
+              : insertErr.message;
+            toast.error(`Credit updated, but rule creation failed: ${msg}`);
           } else {
             toast.success('Credit updated and automation rule created successfully!');
           }
@@ -272,46 +228,13 @@ export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditC
         {/* Section 2: Categories */}
         <div className="space-y-4">
           <h4 className="text-xs font-semibold text-purple-400 uppercase tracking-wider">Categories</h4>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Main Category</label>
-              <select
-                value={selectedMain}
-                onChange={(e) => handleMainChange(e.target.value)}
-                disabled={isLoadingLevels && mainOptions.length === 0}
-                className="w-full bg-slate-900 border border-slate-700/80 text-slate-100 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500/30 transition-all disabled:opacity-50"
-              >
-                <option value="" className="bg-slate-900 text-slate-400">{isLoadingLevels ? '...' : 'Select'}</option>
-                {mainOptions.map(opt => <option key={opt} value={opt} className="bg-slate-900 text-slate-100">{opt}</option>)}
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Sub Category 1</label>
-              <select
-                value={selectedSub1}
-                onChange={(e) => handleSub1Change(e.target.value)}
-                disabled={!selectedMain}
-                className="w-full bg-slate-900 border border-slate-700/80 text-slate-100 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500/30 transition-all disabled:opacity-50"
-              >
-                <option value="" className="bg-slate-900 text-slate-400">Select</option>
-                {sub1Options.map(opt => <option key={opt} value={opt} className="bg-slate-900 text-slate-100">{opt}</option>)}
-              </select>
-            </div>
-
-            {sub2Options.length > 0 && (
-              <div className="space-y-1">
-                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Sub Category 2</label>
-                <select
-                  value={selectedSub2}
-                  onChange={(e) => setSelectedSub2(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700/80 text-slate-100 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500/30 transition-all"
-                >
-                  <option value="" className="bg-slate-900 text-slate-400">Select</option>
-                  {sub2Options.map(opt => <option key={opt} value={opt} className="bg-slate-900 text-slate-100">{opt}</option>)}
-                </select>
-              </div>
-            )}
-          </div>
+          <CategoryPathSelector
+            value={categoryPath}
+            onChange={setCategoryPath}
+            canRemove={false}
+            showHeader={false}
+            variant="editor"
+          />
         </div>
 
         {/* Section 3: Additional */}

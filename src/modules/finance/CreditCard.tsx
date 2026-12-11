@@ -1,6 +1,7 @@
 import React from 'react';
 import { Edit2, Trash2, CreditCard as CreditCardIcon } from 'lucide-react';
 import type { FinanceCredit } from '../../hooks/finance/useCredits';
+import { formatCreditSubcategoryDisplay } from './services/creditCategoryUtils';
 
 interface CreditCardProps {
   credit: FinanceCredit;
@@ -22,10 +23,7 @@ export const CreditCard: React.FC<CreditCardProps> = ({
   formId
 }) => {
   const departmentName = credit.main_category || 'Uncategorized';
-  const categoryHierarchy = [
-    credit.sub_category1,
-    credit.sub_category2
-  ].filter(Boolean).join(' › ') || 'General';
+  const categoryHierarchy = formatCreditSubcategoryDisplay(credit);
 
   const sourceName = credit.source?.trim() || 'No Source';
 

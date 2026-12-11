@@ -4,12 +4,16 @@ import { AuthContext } from '../../contexts/AuthContext';
 import { SUPABASE_TABLES } from '../../config/supabaseTables';
 import { fetchAllPaginated } from '../../modules/finance/services/supabasePaginationUtils';
 import { sharedCreditStore } from '../../modules/finance/services/financeSharedStore';
+import { normalizeCreditCategoryFields } from '../../modules/finance/services/creditCategoryUtils';
+import { normalizePathLevel5Values } from '../../modules/finance/services/expenseCategoryPathUtils';
 
 export interface FinanceCredit {
   id?: string;
   main_category: string | null;
   sub_category1: string | null;
   sub_category2: string | null;
+  sub_category3?: string | null;
+  sub_category3_values?: string[];
   amount: number | null;
   source: string | null;
   payment_mode: string | null;
@@ -68,7 +72,9 @@ const fetchCreditsFromDb = async (): Promise<FinanceCredit[]> => {
     }
   }
 
-  return fetchResult.filter(e => e.status !== 'archived');
+  return fetchResult
+    .filter(e => e.status !== 'archived')
+    .map(e => normalizeCreditCategoryFields(e));
 };
 
 const fetchCreditImportsFromDb = async (): Promise<CreditImport[]> => {
@@ -213,10 +219,16 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
 
   const updateCredit = async (id: string, updates: Partial<FinanceCredit>) => {
     try {
-      console.log('Credit Update Payload', updates);
+      const sanitizedUpdates: Partial<FinanceCredit> = {
+        ...updates,
+        ...(updates.sub_category3_values !== undefined
+          ? { sub_category3_values: normalizePathLevel5Values(updates.sub_category3_values) }
+          : {}),
+      };
+      console.log('Credit Update Payload', sanitizedUpdates);
       const { data, error } = await supabase
         .from(SUPABASE_TABLES.creditsRow)
-        .update(updates)
+        .update(sanitizedUpdates)
         .eq('id', id)
         .select()
         .single();
@@ -225,8 +237,9 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
         throw new Error(`${error.message} - ${error.details}`);
       }
 
-      setCredits(prev => prev.map(c => c.id === id ? data : c));
-      return { success: true, data };
+      const normalized = normalizeCreditCategoryFields(data);
+      setCredits(prev => prev.map(c => c.id === id ? normalized : c));
+      return { success: true, data: normalized };
     } catch (e: unknown) {
       console.error('Failed to update credit:', e);
       return { success: false, error: e instanceof Error ? e.message : 'Unknown error' };
@@ -255,6 +268,8 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
           main_category: credit.main_category,
           sub_category1: credit.sub_category1,
           sub_category2: credit.sub_category2,
+          sub_category3: credit.sub_category3 ?? null,
+          sub_category3_values: normalizePathLevel5Values(credit.sub_category3_values),
           source: credit.source,
           payment_mode: credit.payment_mode
         };
@@ -269,8 +284,10 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
             .from(SUPABASE_TABLES.creditsRow)
             .update({
               main_category: applied.main_category,
-              sub_category1: applied.sub_category1,
-              sub_category2: applied.sub_category2,
+              sub_category1: applied.sub_category1 ?? null,
+              sub_category2: applied.sub_category2 ?? null,
+              sub_category3: applied.sub_category3 ?? null,
+              sub_category3_values: normalizePathLevel5Values(applied.sub_category3_values),
               source: applied.source,
               payment_mode: applied.payment_mode
             })

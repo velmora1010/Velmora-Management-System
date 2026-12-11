@@ -1,5 +1,6 @@
 import { supabase } from '../../lib/supabase';
 import { NormalizedTransaction } from '../documentPipeline/types';
+import { normalizePathLevel5Values } from '../../modules/finance/services/expenseCategoryPathUtils';
 
 export interface CreditRule {
   id: string;
@@ -7,6 +8,8 @@ export interface CreditRule {
   main_category: string | null;
   sub_category1: string | null;
   sub_category2: string | null;
+  sub_category3?: string | null;
+  sub_category3_values?: string[];
   source: string | null;
   payment_mode: string | null;
   priority: number;
@@ -66,6 +69,10 @@ export class CreditRuleEngine {
       result.main_category = result.main_category || matchedRule.main_category || undefined;
       result.sub_category1 = result.sub_category1 || matchedRule.sub_category1 || undefined;
       result.sub_category2 = result.sub_category2 || matchedRule.sub_category2 || undefined;
+      result.sub_category3 = result.sub_category3 || matchedRule.sub_category3 || undefined;
+      const existingL5 = normalizePathLevel5Values(result.sub_category3_values);
+      const ruleL5 = normalizePathLevel5Values(matchedRule.sub_category3_values);
+      result.sub_category3_values = existingL5.length > 0 ? existingL5 : ruleL5;
       result.source = result.source || matchedRule.source || undefined;
       result.payment_mode = result.payment_mode || matchedRule.payment_mode || undefined;
     } else {
