@@ -1,5 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } from 'recharts';
+import toast from 'react-hot-toast';
 import {
   BarChart3,
   Layers,
@@ -12,9 +13,12 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
-  X
+  X,
+  Download,
+  Loader2
 } from 'lucide-react';
 import type { FinanceExpense } from '../../hooks/finance/useExpenses';
+import { exportExpenseAnalyticsToExcel } from './services/expenseAnalyticsExcelExportUtils';
 
 interface ExpenseAnalyticsProps {
   expenses: FinanceExpense[];
@@ -275,6 +279,10 @@ export const ExpenseAnalytics = ({ expenses }: ExpenseAnalyticsProps) => {
   const [appliedRange, setAppliedRange] = useState<{ from: Date | null; to: Date | null }>({ from: null, to: null });
   const [tempRange, setTempRange] = useState<{ from: Date | null; to: Date | null }>({ from: null, to: null });
   const [viewDate, setViewDate] = useState(new Date());
+
+  // Excel Export State
+  const [isExporting, setIsExporting] = useState(false);
+  const isExportingRef = useRef(false);
 
   // Filter expenses by date range BEFORE analytics calculation
   const filteredExpensesForAnalytics = useMemo(() => {
@@ -580,6 +588,41 @@ export const ExpenseAnalytics = ({ expenses }: ExpenseAnalyticsProps) => {
             <span className="text-slate-400 font-medium">Categories:</span>
             <span className="text-slate-200 font-semibold">{mainData.length}</span>
           </div>
+
+          <button
+            type="button"
+            disabled={isExporting}
+            onClick={async () => {
+              if (isExportingRef.current) return;
+              isExportingRef.current = true;
+              setIsExporting(true);
+              try {
+                const { rowCount, filename } = await exportExpenseAnalyticsToExcel({
+                  expenses,
+                  appliedRange,
+                  drilldown: {
+                    selectedMain,
+                    selectedSub1,
+                    selectedSub2,
+                  },
+                  dateRangeLabel: getAppliedRangeText(),
+                });
+                toast.success(`Exported ${rowCount} expense ${rowCount === 1 ? 'record' : 'records'} to ${filename}`);
+              } catch (err) {
+                console.error('Failed to export Expense Analytics to Excel:', err);
+                const msg = err instanceof Error ? err.message : 'Failed to export Expense Analytics to Excel.';
+                toast.error(msg);
+              } finally {
+                isExportingRef.current = false;
+                setIsExporting(false);
+              }
+            }}
+            aria-label="Download Expense Analytics Excel"
+            className="flex items-center gap-2 px-3.5 py-1.5 bg-slate-800/80 border border-slate-700/80 rounded-xl text-xs font-semibold text-slate-200 hover:bg-slate-700/80 hover:border-purple-500/50 transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isExporting ? <Loader2 size={14} className="animate-spin text-purple-400" /> : <Download size={14} className="text-purple-400" />}
+            <span>{isExporting ? 'Exporting...' : 'Download Excel'}</span>
+          </button>
 
           {/* Date Range Picker Trigger */}
           <div className="relative">
