@@ -38,7 +38,7 @@ export class CreditRuleEngine {
   /**
    * Safely matches a keyword as a distinct phrase or word boundary.
    */
-  private static matchesKeyword(description: string, keyword: string | null | undefined): boolean {
+  static matchesKeyword(description: string, keyword: string | null | undefined): boolean {
     if (!keyword || !description) return false;
     const cleanKeyword = keyword.trim().toLowerCase();
     if (!cleanKeyword) return false;
@@ -75,9 +75,11 @@ export class CreditRuleEngine {
       result.sub_category3_values = existingL5.length > 0 ? existingL5 : ruleL5;
       result.source = result.source || matchedRule.source || undefined;
       result.payment_mode = result.payment_mode || matchedRule.payment_mode || undefined;
+      result.matchedRuleId = matchedRule.id;
     } else {
       // Fallback behavior
       result.main_category = result.main_category || 'Uncategorized';
+      result.matchedRuleId = null;
     }
 
     return result;

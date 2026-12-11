@@ -6,6 +6,9 @@ import { fetchAllPaginated } from '../../modules/finance/services/supabasePagina
 import { sharedCreditStore } from '../../modules/finance/services/financeSharedStore';
 import { normalizeCreditCategoryFields } from '../../modules/finance/services/creditCategoryUtils';
 import { normalizePathLevel5Values } from '../../modules/finance/services/expenseCategoryPathUtils';
+import { reprocessCreditRule, type CreditReevaluationSummary } from '../../modules/finance/services/creditReevaluationService';
+
+export type CreditCategorizationSource = 'unassigned' | 'auto_rule' | 'manual' | 'unknown';
 
 export interface FinanceCredit {
   id?: string;
@@ -20,6 +23,9 @@ export interface FinanceCredit {
   bank_account: string | null;
   notes: string | null;
   status?: string;
+  manually_edited?: boolean;
+  categorization_source?: CreditCategorizationSource;
+  matched_rule_id?: string | null;
   created_at?: string;
   import_batch_id?: string | null;
   import_file_name?: string | null;
@@ -164,8 +170,12 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
       if (importError) throw importError;
 
       const rowsToInsert = creditsData.map(cred => {
+        const categorizationSource: CreditCategorizationSource = cred.categorization_source ?? 'unknown';
         return {
           ...cred,
+          manually_edited: cred.manually_edited ?? false,
+          categorization_source: categorizationSource,
+          matched_rule_id: categorizationSource === 'auto_rule' ? (cred.matched_rule_id ?? null) : null,
           status: 'active',
           import_batch_id: batch_id,
           import_file_name: file_name,
@@ -298,7 +308,7 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
 
       if (promises.length > 0) {
         await Promise.all(promises);
-        await fetchCredits();
+        await fetchCredits(true);
       }
 
       return {
@@ -313,6 +323,14 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
     }
   };
 
+  const reprocessRuleById = useCallback(async (ruleId: string): Promise<CreditReevaluationSummary> => {
+    const summary = await reprocessCreditRule(credits, ruleId);
+    if (summary.updated > 0) {
+      await fetchCredits(true);
+    }
+    return summary;
+  }, [credits, fetchCredits]);
+
   return {
     credits,
     imports,
@@ -325,6 +343,7 @@ export const useCredits = (options: UseCreditsOptions = {}) => {
     deleteBatch,
     updateCredit,
     archiveCredit,
-    reprocessRules
+    reprocessRules,
+    reprocessRuleById
   };
 };

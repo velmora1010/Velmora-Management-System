@@ -126,12 +126,17 @@ export const UploadCredit = ({ onClose }: UploadCreditProps) => {
           created_at: parsedDateForCreatedAt ? parsedDateForCreatedAt.toISOString() : null,
           amount: tx.amount,
           notes: tx.notes || '',
-          source: 'Unknown Source', // 'source' instead of 'vendor'
-          main_category: 'Uncategorized', // No rule engine yet
-          sub_category1: null,
-          sub_category2: null,
-          payment_mode: 'Bank Transfer',
-          bank_account: null
+          source: tx.source || 'Unknown Source',
+          main_category: tx.main_category || 'Uncategorized',
+          sub_category1: tx.sub_category1 || null,
+          sub_category2: tx.sub_category2 || null,
+          sub_category3: tx.sub_category3 || null,
+          sub_category3_values: Array.isArray(tx.sub_category3_values) ? tx.sub_category3_values : [],
+          payment_mode: tx.payment_mode || 'Bank Transfer',
+          bank_account: null,
+          manually_edited: false,
+          categorization_source: tx.matchedRuleId ? 'auto_rule' : 'unassigned',
+          matched_rule_id: tx.matchedRuleId ?? null
         } as FinanceCredit;
       });
 
