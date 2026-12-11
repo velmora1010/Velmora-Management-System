@@ -1,8 +1,358 @@
 import { supabase } from '../lib/supabase';
-import type { CustomerTicket, CustomCourierPartnerRecord } from '../types/customer-tickets';
+import type { CustomerTicket, CustomCourierPartnerRecord, CustomIssueTypeRecord, CustomSubIssueRecord } from '../types/customer-tickets';
 import { logActivity } from './activityService';
-import { isResendProductTicket, isRtoResendTicket } from '../config/ticketConfig';
+import { isResendProductTicket } from '../config/ticketConfig';
 import type { DateRange } from '../components/ui/DateRangePickerModal';
+
+export const TICKET_REQUEST_TIMEOUT_MS = 15000;
+export const DEFAULT_TICKETS_PAGE_SIZE = 50;
+const TICKET_ANALYTICS_CHUNK_SIZE = 1000;
+const METADATA_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Explicit minimal column projections (never over-fetch `select('*')` for analytics, counts, or list views).
+ */
+export const TICKET_ANALYTICS_COLUMNS =
+  'id, status, issue_type, sub_issue, state, courier_partner, created_at, resolved_at';
+
+export const TICKET_LIST_COLUMNS =
+  'id, ticket_id, customer_name, phone_number, platform, order_id, order_date, awb_number, courier_partner, state, city, issue_type, sub_issue, issue_description, priority, status, created_at, updated_at, resolved_at, resolution_notes, qr_image_url, amount, payment_proof_url, payment_proof_name';
+
+export const RESEND_SUB_ISSUE_OR_FILTER = 'sub_issue.ilike.resend%,sub_issue.ilike.%resend product%';
+export const NON_RESEND_SUB_ISSUE_OR_FILTER = 'sub_issue.is.null,and(sub_issue.not.ilike.resend%,sub_issue.not.ilike.%resend product%)';
+
+export interface TicketListQueryParams {
+  category: 'open' | 'resend' | 'resolved';
+  page?: number;
+  pageSize?: number;
+  search?: string;
+  status?: string;
+  issueType?: string;
+  priority?: string;
+  courierPartner?: string;
+  resolutionFilter?: string;
+  dateRange?: DateRange | null;
+}
+
+export interface TicketListPageResult {
+  tickets: CustomerTicket[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface TicketCategoryCounts {
+  total: number;
+  open: number;
+  resend: number;
+  resolved: number;
+}
+
+export interface TicketAnalyticsRow {
+  id?: number;
+  status: string;
+  issueType: string;
+  subIssue?: string;
+  state?: string;
+  courierPartner?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface TicketErrorState {
+  message: string;
+  technicalDetails: string;
+  code?: string;
+  isTimeout: boolean;
+  timestamp: string;
+}
+
+export class TicketRequestTimeoutError extends Error {
+  public readonly isTimeout = true;
+  public readonly code = 'REQUEST_TIMEOUT';
+  public readonly label: string;
+  public readonly timeoutMs: number;
+
+  constructor(label: string, timeoutMs: number) {
+    super(`Request "${label}" timed out after ${Math.round(timeoutMs / 1000)} seconds.`);
+    this.name = 'TicketRequestTimeoutError';
+    this.label = label;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export const formatTicketError = (err: unknown, contextLabel = 'load customer tickets'): TicketErrorState => {
+  const timestamp = new Date().toISOString();
+  const anyErr = err as any;
+  const rawMessage = String(anyErr?.message || anyErr?.error_description || err || 'Unknown error');
+  const code = anyErr?.code ? String(anyErr.code) : undefined;
+  const details = anyErr?.details ? String(anyErr.details) : '';
+  const hint = anyErr?.hint ? String(anyErr.hint) : '';
+  const lower = rawMessage.toLowerCase();
+
+  const isTimeout =
+    Boolean(anyErr?.isTimeout) ||
+    anyErr?.name === 'TicketRequestTimeoutError' ||
+    anyErr?.name === 'AbortError' ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted');
+
+  let message: string;
+  if (code === 'PGRST003' || lower.includes('acquiring connection from connection pool')) {
+    message = `Unable to ${contextLabel}: the Supabase database connection pool is exhausted (PGRST003). Please retry shortly or restart/inspect active connections in the Supabase Dashboard.`;
+  } else if (isTimeout) {
+    message = `Unable to ${contextLabel}: the database request timed out after ${Math.round(TICKET_REQUEST_TIMEOUT_MS / 1000)}s. The database connection pool may be saturated or unresponsive.`;
+  } else if (code === '42501' || lower.includes('permission denied') || lower.includes('row-level security')) {
+    message = `Access denied while trying to ${contextLabel}. Please verify your account permissions or sign in again.`;
+  } else if (code === 'PGRST205' || code === '42P01' || lower.includes('could not find the table')) {
+    message = `Customer tickets database table is unavailable. Please contact your administrator.`;
+  } else if (lower.includes('failed to fetch') || lower.includes('network') || lower.includes('err_internet_disconnected')) {
+    message = `Network error while trying to ${contextLabel}. Please check your internet connection and retry.`;
+  } else {
+    message = `Failed to ${contextLabel}: ${rawMessage}`;
+  }
+
+  const techParts = [
+    code ? `Code: ${code}` : null,
+    `Message: ${rawMessage}`,
+    details ? `Details: ${details}` : null,
+    hint ? `Hint: ${hint}` : null,
+  ].filter(Boolean);
+
+  return {
+    message,
+    technicalDetails: techParts.join(' | '),
+    code,
+    isTimeout,
+    timestamp,
+  };
+};
+
+const runWithTimeout = async <T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  label: string,
+  timeoutMs = TICKET_REQUEST_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<T> => {
+  const controller = new AbortController();
+  let timedOut = false;
+  let externallyAborted = false;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+
+  const onExternalAbort = () => {
+    externallyAborted = true;
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      const abortErr = new Error(`Request "${label}" was cancelled.`);
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new TicketRequestTimeoutError(label, timeoutMs));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([operation(controller.signal), timeoutPromise]);
+  } catch (err: any) {
+    if (timedOut) {
+      throw new TicketRequestTimeoutError(label, timeoutMs);
+    }
+    if (externallyAborted) {
+      const abortErr = new Error(`Request "${label}" was cancelled.`);
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    if (err?.name === 'AbortError') {
+      throw new TicketRequestTimeoutError(label, timeoutMs);
+    }
+    throw err;
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+};
+
+// In-flight deduplication & metadata caches
+let inFlightAllTickets: Promise<CustomerTicket[]> | null = null;
+let inFlightTicketCounts: Promise<TicketCategoryCounts> | null = null;
+let inFlightDashboardAnalytics: Promise<CustomerTicketDashboardAnalytics> | null = null;
+
+interface CustomCategoriesPayload {
+  customIssueTypes: CustomIssueTypeRecord[];
+  customSubIssues: Array<CustomSubIssueRecord & { issueTypeName?: string }>;
+}
+
+let cachedCustomCategories: { data: CustomCategoriesPayload; fetchedAt: number } | null = null;
+let inFlightCustomCategories: Promise<CustomCategoriesPayload> | null = null;
+
+let cachedCustomCouriers: { data: CustomCourierPartnerRecord[]; fetchedAt: number } | null = null;
+let inFlightCustomCouriers: Promise<CustomCourierPartnerRecord[]> | null = null;
+
+export const invalidateTicketMetadataCache = () => {
+  cachedCustomCategories = null;
+  cachedCustomCouriers = null;
+};
+
+export interface CustomerTicketDashboardAnalytics {
+  totalTickets: number;
+  openTickets: number;
+  resendTickets: number;
+  inProgressTickets: number;
+  resolvedTickets: number;
+  overdueTickets: number;
+  todaysNewTickets: number;
+  avgResolutionDays: number;
+  replacementCount: number;
+  refundCount: number;
+  damagedCount: number;
+  deliveryDelayCount: number;
+  issueTypeCount: Record<string, number>;
+  stateWiseCount: Record<string, number>;
+  courierPartnerCount: Record<string, number>;
+  analyticsRows: TicketAnalyticsRow[];
+}
+
+export const EMPTY_DASHBOARD_ANALYTICS: CustomerTicketDashboardAnalytics = {
+  totalTickets: 0,
+  openTickets: 0,
+  resendTickets: 0,
+  inProgressTickets: 0,
+  resolvedTickets: 0,
+  overdueTickets: 0,
+  todaysNewTickets: 0,
+  avgResolutionDays: 0,
+  replacementCount: 0,
+  refundCount: 0,
+  damagedCount: 0,
+  deliveryDelayCount: 0,
+  issueTypeCount: {},
+  stateWiseCount: {},
+  courierPartnerCount: {},
+  analyticsRows: [],
+};
+
+const mapAnalyticsRowFromDb = (dbObj: any): TicketAnalyticsRow => ({
+  id: dbObj.id,
+  status: dbObj.status || 'Open',
+  issueType: dbObj.issue_type || '',
+  subIssue: dbObj.sub_issue || undefined,
+  state: dbObj.state || undefined,
+  courierPartner: dbObj.courier_partner || undefined,
+  createdAt: dbObj.created_at || '',
+  resolvedAt: dbObj.resolved_at || undefined,
+});
+
+export const computeDashboardAnalytics = (
+  rows: Array<CustomerTicket | TicketAnalyticsRow>
+): CustomerTicketDashboardAnalytics => {
+  const now = new Date();
+
+  const totalTickets = rows.length;
+  const openTickets = rows.filter(t => t.status !== 'Resolved' && !isResendProductTicket(t)).length;
+  const resendTickets = rows.filter(t => t.status !== 'Resolved' && isResendProductTicket(t)).length;
+  const inProgressTickets = rows.filter(t => t.status === 'In Progress').length;
+  const resolvedTickets = rows.filter(t => t.status === 'Resolved').length;
+
+  const overdueTickets = rows.filter(t => {
+    if (t.status === 'Resolved' || !t.createdAt) return false;
+    const createdDate = new Date(t.createdAt);
+    if (isNaN(createdDate.getTime())) return false;
+    const diffTime = Math.abs(now.getTime() - createdDate.getTime());
+    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    return diffDays > 3;
+  }).length;
+
+  const today = now.toISOString().split('T')[0];
+  const todaysNewTickets = rows.filter(t => (t.createdAt || '').startsWith(today)).length;
+
+  const replacementCount = rows.filter(t => t.issueType === 'Replacement').length;
+  const refundCount = rows.filter(t => t.issueType === 'Refund').length;
+  const damagedCount = rows.filter(t => t.issueType === 'Damaged Product').length;
+  const deliveryDelayCount = rows.filter(t => t.issueType === 'Delivery Delay').length;
+
+  const resolvedT = rows.filter(t => t.status === 'Resolved' && t.resolvedAt && t.createdAt);
+  let avgResolutionDays = 0;
+  if (resolvedT.length > 0) {
+    let totalDays = 0;
+    let validCount = 0;
+    resolvedT.forEach(t => {
+      const cDate = new Date(t.createdAt);
+      const rDate = new Date(t.resolvedAt!);
+      if (!isNaN(cDate.getTime()) && !isNaN(rDate.getTime())) {
+        const diffTime = Math.abs(rDate.getTime() - cDate.getTime());
+        totalDays += Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+        validCount++;
+      }
+    });
+    if (validCount > 0) {
+      avgResolutionDays = Math.round((totalDays / validCount) * 10) / 10;
+    }
+  }
+
+  const issueTypeCount = rows.reduce((acc, t) => {
+    const key = t.issueType || 'Unspecified';
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {} as Record<string, number>);
+
+  const stateWiseCount = rows.reduce((acc, t) => {
+    const key = t.state?.trim() || 'Unknown';
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {} as Record<string, number>);
+
+  const courierPartnerCount = rows.reduce((acc, t) => {
+    const key = t.courierPartner?.trim() || 'Unknown';
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {} as Record<string, number>);
+
+  const analyticsRows: TicketAnalyticsRow[] = rows.map(t => ({
+    id: t.id,
+    status: t.status,
+    issueType: t.issueType,
+    subIssue: t.subIssue,
+    state: t.state,
+    courierPartner: t.courierPartner,
+    createdAt: t.createdAt,
+    resolvedAt: t.resolvedAt,
+  }));
+
+  return {
+    totalTickets,
+    openTickets,
+    resendTickets,
+    inProgressTickets,
+    resolvedTickets,
+    overdueTickets,
+    todaysNewTickets,
+    avgResolutionDays,
+    replacementCount,
+    refundCount,
+    damagedCount,
+    deliveryDelayCount,
+    issueTypeCount,
+    stateWiseCount,
+    courierPartnerCount,
+    analyticsRows,
+  };
+};
 
 const normalizeDate = (val?: string | null): string | null => {
   if (!val || typeof val !== 'string' || !val.trim()) return null;
@@ -79,92 +429,328 @@ const mapFromDb = (dbObj: any): CustomerTicket => {
   };
 };
 
+const sanitizePostgrestSearchTerm = (raw: string): string =>
+  raw
+    .trim()
+    .replace(/[(),*"%\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
 export const customerTicketsService = {
-  async getAllTickets() {
-    const { data, error } = await supabase
-      .from('customer_tickets')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    return (data || []).map(mapFromDb);
-  },
+  /**
+   * Lightweight zero-row HEAD exact-count queries for navigation badge counts.
+   * Avoids downloading any row payloads just to compute tab counts.
+   */
+  async getTicketCounts(options?: {
+    force?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<TicketCategoryCounts> {
+    const force = options?.force ?? false;
+    const timeoutMs = options?.timeoutMs ?? TICKET_REQUEST_TIMEOUT_MS;
 
-  async getOpenTickets() {
-    const { data, error } = await supabase
-      .from('customer_tickets')
-      .select('*')
-      .neq('status', 'Resolved')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    return (data || []).map(mapFromDb).filter(t => !isResendProductTicket(t));
-  },
-
-  async getResolvedTickets() {
-    const { data, error } = await supabase
-      .from('customer_tickets')
-      .select('*')
-      .eq('status', 'Resolved')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    return (data || []).map(mapFromDb);
-  },
-
-  async getResendTickets(dateRange?: DateRange | null) {
-    let query = supabase
-      .from('customer_tickets')
-      .select('*')
-      .neq('status', 'Resolved')
-      .order('created_at', { ascending: false });
-
-    if (dateRange?.startDate) {
-      query = query.gte('created_at', dateRange.startDate.toISOString());
-    }
-    if (dateRange?.endDate) {
-      query = query.lte('created_at', dateRange.endDate.toISOString());
+    if (!force && !options?.signal && inFlightTicketCounts) {
+      return inFlightTicketCounts;
     }
 
-    const { data, error } = await query;
-    if (error) throw error;
-    return (data || []).map(mapFromDb).filter(isResendProductTicket);
-  },
+    const fetchPromise = runWithTimeout(async (signal) => {
+      const [activeRes, resendRes, resolvedRes] = await Promise.all([
+        supabase
+          .from('customer_tickets')
+          .select('id', { count: 'exact', head: true })
+          .neq('status', 'Resolved')
+          .abortSignal(signal),
+        supabase
+          .from('customer_tickets')
+          .select('id', { count: 'exact', head: true })
+          .neq('status', 'Resolved')
+          .or(RESEND_SUB_ISSUE_OR_FILTER)
+          .abortSignal(signal),
+        supabase
+          .from('customer_tickets')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'Resolved')
+          .abortSignal(signal),
+      ]);
 
-  async getDeliveredResendTickets(dateRange?: DateRange | null) {
-    let query = supabase
-      .from('customer_tickets')
-      .select('*')
-      .eq('status', 'Resolved')
-      .order('resolved_at', { ascending: false });
+      if (activeRes.error) throw activeRes.error;
+      if (resendRes.error) throw resendRes.error;
+      if (resolvedRes.error) throw resolvedRes.error;
 
-    if (dateRange?.startDate) {
-      query = query.gte('created_at', dateRange.startDate.toISOString());
+      const activeTotal = activeRes.count ?? 0;
+      const resend = resendRes.count ?? 0;
+      const resolved = resolvedRes.count ?? 0;
+      const open = Math.max(0, activeTotal - resend);
+
+      return {
+        total: activeTotal + resolved,
+        open,
+        resend,
+        resolved,
+      };
+    }, 'fetch ticket category counts', timeoutMs, options?.signal).finally(() => {
+      if (inFlightTicketCounts === fetchPromise) {
+        inFlightTicketCounts = null;
+      }
+    });
+
+    if (!options?.signal) {
+      inFlightTicketCounts = fetchPromise;
     }
-    if (dateRange?.endDate) {
-      query = query.lte('created_at', dateRange.endDate.toISOString());
+    return fetchPromise;
+  },
+
+  /**
+   * Server-side filtered, paginated ticket query using explicit minimal column projection.
+   * Never downloads the entire table when browsing Open, Resend, or Resolved tabs.
+   */
+  async getTicketsPage(
+    params: TicketListQueryParams,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<TicketListPageResult> {
+    const page = Math.max(1, params.page ?? 1);
+    const pageSize = Math.max(1, params.pageSize ?? DEFAULT_TICKETS_PAGE_SIZE);
+    const from = (page - 1) * pageSize;
+    const to = from + pageSize - 1;
+    const timeoutMs = options?.timeoutMs ?? TICKET_REQUEST_TIMEOUT_MS;
+
+    const categoryLabel =
+      params.category === 'open'
+        ? 'open tickets'
+        : params.category === 'resend'
+          ? 'resend product tickets'
+          : 'resolved tickets';
+
+    return runWithTimeout(async (signal) => {
+      let query = supabase
+        .from('customer_tickets')
+        .select(TICKET_LIST_COLUMNS, { count: 'exact' });
+
+      // Category-specific canonical filter
+      if (params.category === 'open') {
+        query = query
+          .neq('status', 'Resolved')
+          .or(NON_RESEND_SUB_ISSUE_OR_FILTER);
+      } else if (params.category === 'resend') {
+        query = query
+          .neq('status', 'Resolved')
+          .or(RESEND_SUB_ISSUE_OR_FILTER);
+      } else {
+        query = query.eq('status', 'Resolved');
+      }
+
+      // Server-side attribute filters
+      if (params.status) {
+        query = query.eq('status', params.status);
+      }
+      if (params.issueType) {
+        query = query.eq('issue_type', params.issueType);
+      }
+      if (params.priority) {
+        query = query.eq('priority', params.priority);
+      }
+      if (params.courierPartner) {
+        query = query.eq('courier_partner', params.courierPartner);
+      }
+
+      // Resolution type filter (used on Resolved Tickets)
+      if (params.resolutionFilter === 'Resend Product') {
+        query = query.or(RESEND_SUB_ISSUE_OR_FILTER);
+      } else if (params.resolutionFilter === 'Refund Amount') {
+        query = query
+          .or('sub_issue.ilike.refund%,sub_issue.ilike.refund amount')
+          .or(NON_RESEND_SUB_ISSUE_OR_FILTER);
+      }
+
+      // Date range filter
+      if (params.dateRange?.startDate) {
+        query = query.gte('created_at', params.dateRange.startDate.toISOString());
+      }
+      if (params.dateRange?.endDate) {
+        query = query.lte('created_at', params.dateRange.endDate.toISOString());
+      }
+
+      // Server-side search across key customer/order/shipment fields
+      const safeSearch = params.search ? sanitizePostgrestSearchTerm(params.search) : '';
+      if (safeSearch) {
+        const pattern = `*${safeSearch}*`;
+        query = query.or(
+          [
+            `ticket_id.ilike.${pattern}`,
+            `customer_name.ilike.${pattern}`,
+            `order_id.ilike.${pattern}`,
+            `awb_number.ilike.${pattern}`,
+            `phone_number.ilike.${pattern}`,
+            `courier_partner.ilike.${pattern}`,
+            `platform.ilike.${pattern}`,
+            `sub_issue.ilike.${pattern}`,
+            `issue_type.ilike.${pattern}`,
+            `state.ilike.${pattern}`,
+            `city.ilike.${pattern}`,
+          ].join(',')
+        );
+      }
+
+      const { data, error, count } = await query
+        .order('created_at', { ascending: false })
+        .range(from, to)
+        .abortSignal(signal);
+
+      if (error) throw error;
+
+      const totalCount = count ?? (data?.length || 0);
+      const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+
+      return {
+        tickets: (data || []).map(mapFromDb),
+        totalCount,
+        page,
+        pageSize,
+        totalPages,
+      };
+    }, `fetch ${categoryLabel} (page ${page})`, timeoutMs, options?.signal);
+  },
+
+  async getAllTickets(options?: { force?: boolean; timeoutMs?: number }) {
+    const force = options?.force ?? false;
+    const timeoutMs = options?.timeoutMs ?? TICKET_REQUEST_TIMEOUT_MS;
+
+    if (!force && inFlightAllTickets) {
+      return inFlightAllTickets;
     }
 
-    const { data, error } = await query;
-    if (error) throw error;
-    return (data || []).map(mapFromDb).filter(isResendProductTicket);
+    const fetchPromise = runWithTimeout(async (signal) => {
+      const allRows: any[] = [];
+      let from = 0;
+
+      while (true) {
+        const to = from + TICKET_ANALYTICS_CHUNK_SIZE - 1;
+        const { data, error } = await supabase
+          .from('customer_tickets')
+          .select(TICKET_LIST_COLUMNS)
+          .order('created_at', { ascending: false })
+          .range(from, to)
+          .abortSignal(signal);
+
+        if (error) throw error;
+
+        const batch = data || [];
+        allRows.push(...batch);
+
+        if (batch.length < TICKET_ANALYTICS_CHUNK_SIZE) {
+          break;
+        }
+        from += TICKET_ANALYTICS_CHUNK_SIZE;
+      }
+
+      return allRows.map(mapFromDb);
+    }, 'fetch all customer tickets', timeoutMs).finally(() => {
+      if (inFlightAllTickets === fetchPromise) {
+        inFlightAllTickets = null;
+      }
+    });
+
+    inFlightAllTickets = fetchPromise;
+    return fetchPromise;
   },
 
-  async getTicketById(id: number) {
-    const { data, error } = await supabase
-      .from('customer_tickets')
-      .select('*')
-      .eq('id', id)
-      .single();
-    if (error) throw error;
-    return mapFromDb(data);
+  async getOpenTickets(timeoutMs = TICKET_REQUEST_TIMEOUT_MS) {
+    return runWithTimeout(async (signal) => {
+      const { data, error } = await supabase
+        .from('customer_tickets')
+        .select(TICKET_LIST_COLUMNS)
+        .neq('status', 'Resolved')
+        .or(NON_RESEND_SUB_ISSUE_OR_FILTER)
+        .order('created_at', { ascending: false })
+        .abortSignal(signal);
+      if (error) throw error;
+      return (data || []).map(mapFromDb);
+    }, 'fetch open tickets', timeoutMs);
   },
 
-  async getTicketByTicketId(ticketId: string) {
-    const { data, error } = await supabase
-      .from('customer_tickets')
-      .select('*')
-      .eq('ticket_id', ticketId)
-      .maybeSingle();
-    if (error) throw error;
-    return data ? mapFromDb(data) : null;
+  async getResolvedTickets(timeoutMs = TICKET_REQUEST_TIMEOUT_MS) {
+    return runWithTimeout(async (signal) => {
+      const { data, error } = await supabase
+        .from('customer_tickets')
+        .select(TICKET_LIST_COLUMNS)
+        .eq('status', 'Resolved')
+        .order('created_at', { ascending: false })
+        .abortSignal(signal);
+      if (error) throw error;
+      return (data || []).map(mapFromDb);
+    }, 'fetch resolved tickets', timeoutMs);
+  },
+
+  async getResendTickets(dateRange?: DateRange | null, timeoutMs = TICKET_REQUEST_TIMEOUT_MS) {
+    return runWithTimeout(async (signal) => {
+      let query = supabase
+        .from('customer_tickets')
+        .select(TICKET_LIST_COLUMNS)
+        .neq('status', 'Resolved')
+        .or(RESEND_SUB_ISSUE_OR_FILTER)
+        .order('created_at', { ascending: false })
+        .abortSignal(signal);
+
+      if (dateRange?.startDate) {
+        query = query.gte('created_at', dateRange.startDate.toISOString());
+      }
+      if (dateRange?.endDate) {
+        query = query.lte('created_at', dateRange.endDate.toISOString());
+      }
+
+      const { data, error } = await query;
+      if (error) throw error;
+      return (data || []).map(mapFromDb);
+    }, 'fetch resend product tickets', timeoutMs);
+  },
+
+  async getDeliveredResendTickets(dateRange?: DateRange | null, timeoutMs = TICKET_REQUEST_TIMEOUT_MS) {
+    return runWithTimeout(async (signal) => {
+      let query = supabase
+        .from('customer_tickets')
+        .select(TICKET_LIST_COLUMNS)
+        .eq('status', 'Resolved')
+        .or(RESEND_SUB_ISSUE_OR_FILTER)
+        .order('resolved_at', { ascending: false })
+        .abortSignal(signal);
+
+      if (dateRange?.startDate) {
+        query = query.gte('created_at', dateRange.startDate.toISOString());
+      }
+      if (dateRange?.endDate) {
+        query = query.lte('created_at', dateRange.endDate.toISOString());
+      }
+
+      const { data, error } = await query;
+      if (error) throw error;
+      return (data || []).map(mapFromDb);
+    }, 'fetch delivered resend tickets', timeoutMs);
+  },
+
+  async getTicketById(id: number, timeoutMs = TICKET_REQUEST_TIMEOUT_MS) {
+    return runWithTimeout(async (signal) => {
+      const { data, error } = await supabase
+        .from('customer_tickets')
+        .select('*')
+        .eq('id', id)
+        .abortSignal(signal)
+        .single();
+      if (error) throw error;
+      return mapFromDb(data);
+    }, `fetch ticket #${id}`, timeoutMs);
+  },
+
+  async getTicketByTicketId(ticketId: string, timeoutMs = TICKET_REQUEST_TIMEOUT_MS) {
+    return runWithTimeout(async (signal) => {
+      const { data, error } = await supabase
+        .from('customer_tickets')
+        .select('*')
+        .eq('ticket_id', ticketId)
+        .abortSignal(signal)
+        .maybeSingle();
+      if (error) throw error;
+      return data ? mapFromDb(data) : null;
+    }, `fetch ticket ${ticketId}`, timeoutMs);
   },
 
   async checkOrderIdExists(orderId: string, excludeTicketDbId?: number): Promise<{ exists: boolean; existingTicket: CustomerTicket | null }> {
@@ -349,107 +935,93 @@ export const customerTicketsService = {
     return data ? mapFromDb(data) : null;
   },
   
-  async getDashboardAnalytics() {
-    const allTickets = await this.getAllTickets();
-    const now = new Date();
-    
-    // Summary counts
-    const totalTickets = allTickets.length;
-    const openTickets = allTickets.filter(t => t.status !== 'Resolved' && !isResendProductTicket(t)).length;
-    const resendTickets = allTickets.filter(t => t.status !== 'Resolved' && isResendProductTicket(t)).length;
-    const inProgressTickets = allTickets.filter(t => t.status === 'In Progress').length;
-    const resolvedTickets = allTickets.filter(t => t.status === 'Resolved').length;
-    
-    // Overdue (Open for > 3 days)
-    const overdueTickets = allTickets.filter(t => {
-      if (t.status === 'Resolved') return false;
-      const createdDate = new Date(t.createdAt);
-      const diffTime = Math.abs(now.getTime() - createdDate.getTime());
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-      return diffDays > 3;
-    }).length;
+  /**
+   * Lightweight dashboard analytics query: fetches ONLY the 8 columns needed for KPIs & charts
+   * (no descriptions, notes, payment proofs, QR URLs, or PII columns).
+   */
+  async getDashboardAnalytics(options?: {
+    force?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<CustomerTicketDashboardAnalytics> {
+    const force = options?.force ?? false;
+    const timeoutMs = options?.timeoutMs ?? TICKET_REQUEST_TIMEOUT_MS;
 
-    // Today's new tickets
-    const today = now.toISOString().split('T')[0];
-    const todaysNewTickets = allTickets.filter(t => t.createdAt.startsWith(today)).length;
-    
-    // Issue types
-    const replacementCount = allTickets.filter(t => t.issueType === 'Replacement').length;
-    const refundCount = allTickets.filter(t => t.issueType === 'Refund').length;
-    const damagedCount = allTickets.filter(t => t.issueType === 'Damaged Product').length;
-    const deliveryDelayCount = allTickets.filter(t => t.issueType === 'Delivery Delay').length;
-    
-    // Avg resolution time
-    const resolvedT = allTickets.filter(t => t.status === 'Resolved' && t.resolvedAt);
-    let avgResolutionDays = 0;
-    if (resolvedT.length > 0) {
-      let totalDays = 0;
-      resolvedT.forEach(t => {
-        const cDate = new Date(t.createdAt);
-        const rDate = new Date(t.resolvedAt!);
-        const diffTime = Math.abs(rDate.getTime() - cDate.getTime());
-        totalDays += Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-      });
-      avgResolutionDays = Math.round((totalDays / resolvedT.length) * 10) / 10;
+    if (!force && !options?.signal && inFlightDashboardAnalytics) {
+      return inFlightDashboardAnalytics;
     }
 
-    // Chart Data Helpers
-    const issueTypeCount = allTickets.reduce((acc, t) => {
-      acc[t.issueType] = (acc[t.issueType] || 0) + 1;
-      return acc;
-    }, {} as Record<string, number>);
+    const fetchPromise = runWithTimeout(async (signal) => {
+      const allRows: TicketAnalyticsRow[] = [];
+      let from = 0;
 
-    const stateWiseCount = allTickets.reduce((acc, t) => {
-      acc[t.state || 'Unknown'] = (acc[t.state || 'Unknown'] || 0) + 1;
-      return acc;
-    }, {} as Record<string, number>);
-    
-    const courierPartnerCount = allTickets.reduce((acc, t) => {
-      acc[t.courierPartner || 'Unknown'] = (acc[t.courierPartner || 'Unknown'] || 0) + 1;
-      return acc;
-    }, {} as Record<string, number>);
+      while (true) {
+        const to = from + TICKET_ANALYTICS_CHUNK_SIZE - 1;
+        const { data, error } = await supabase
+          .from('customer_tickets')
+          .select(TICKET_ANALYTICS_COLUMNS)
+          .order('created_at', { ascending: false })
+          .range(from, to)
+          .abortSignal(signal);
 
-    return {
-      totalTickets,
-      openTickets,
-      inProgressTickets,
-      resolvedTickets,
-      overdueTickets,
-      todaysNewTickets,
-      avgResolutionDays,
-      replacementCount,
-      refundCount,
-      damagedCount,
-      deliveryDelayCount,
-      issueTypeCount,
-      stateWiseCount,
-      courierPartnerCount,
-      allTickets
-    };
+        if (error) throw error;
+
+        const batch = data || [];
+        for (const row of batch) {
+          allRows.push(mapAnalyticsRowFromDb(row));
+        }
+
+        if (batch.length < TICKET_ANALYTICS_CHUNK_SIZE) {
+          break;
+        }
+        from += TICKET_ANALYTICS_CHUNK_SIZE;
+      }
+
+      return computeDashboardAnalytics(allRows);
+    }, 'fetch ticket dashboard analytics', timeoutMs, options?.signal).finally(() => {
+      if (inFlightDashboardAnalytics === fetchPromise) {
+        inFlightDashboardAnalytics = null;
+      }
+    });
+
+    if (!options?.signal) {
+      inFlightDashboardAnalytics = fetchPromise;
+    }
+    return fetchPromise;
   },
 
   // ==========================================
   // CUSTOM CATEGORY MANAGEMENT SERVICES
   // ==========================================
-  async getCustomCategories() {
-    try {
-      const { data: issueTypes, error: itError } = await supabase
-        .from('ticket_issue_types')
-        .select('*')
-        .eq('active', true)
-        .order('name', { ascending: true });
+  async getCustomCategories(options?: { force?: boolean }): Promise<CustomCategoriesPayload> {
+    const force = options?.force ?? false;
+    if (!force && cachedCustomCategories && (Date.now() - cachedCustomCategories.fetchedAt) < METADATA_CACHE_TTL_MS) {
+      return cachedCustomCategories.data;
+    }
+    if (!force && inFlightCustomCategories) {
+      return inFlightCustomCategories;
+    }
+
+    const fetchPromise = runWithTimeout<CustomCategoriesPayload>(async (signal) => {
+      const [{ data: issueTypes, error: itError }, { data: subIssues, error: siError }] = await Promise.all([
+        supabase
+          .from('ticket_issue_types')
+          .select('*')
+          .eq('active', true)
+          .order('name', { ascending: true })
+          .abortSignal(signal),
+        supabase
+          .from('ticket_sub_issues')
+          .select(`
+            *,
+            ticket_issue_types ( id, name )
+          `)
+          .eq('active', true)
+          .order('name', { ascending: true })
+          .abortSignal(signal),
+      ]);
 
       if (itError) throw itError;
-
-      const { data: subIssues, error: siError } = await supabase
-        .from('ticket_sub_issues')
-        .select(`
-          *,
-          ticket_issue_types ( id, name )
-        `)
-        .eq('active', true)
-        .order('name', { ascending: true });
-
       if (siError) throw siError;
 
       const customSubIssues = (subIssues || []).map((item: any) => ({
@@ -462,17 +1034,28 @@ export const customerTicketsService = {
         issueTypeName: item.ticket_issue_types?.name
       }));
 
-      return {
+      const payload: CustomCategoriesPayload = {
         customIssueTypes: issueTypes || [],
         customSubIssues
       };
-    } catch (err: any) {
-      console.warn('Custom ticket categories tables not available yet or query failed:', err.message);
-      return {
-        customIssueTypes: [],
-        customSubIssues: []
-      };
-    }
+      cachedCustomCategories = { data: payload, fetchedAt: Date.now() };
+      return payload;
+    }, 'fetch custom ticket categories', 10000)
+      .catch((err: any) => {
+        console.warn('[CustomerTickets] Custom ticket categories query failed or timed out:', err?.message || err);
+        return {
+          customIssueTypes: [],
+          customSubIssues: []
+        };
+      })
+      .finally(() => {
+        if (inFlightCustomCategories === fetchPromise) {
+          inFlightCustomCategories = null;
+        }
+      });
+
+    inFlightCustomCategories = fetchPromise;
+    return fetchPromise;
   },
 
   async ensureIssueTypeRecord(issueTypeName: string) {
@@ -548,6 +1131,7 @@ export const customerTicketsService = {
       throw error;
     }
 
+    cachedCustomCategories = null;
     return data;
   },
 
@@ -589,6 +1173,7 @@ export const customerTicketsService = {
       throw error;
     }
 
+    cachedCustomCategories = null;
     return data;
   },
 
@@ -685,25 +1270,47 @@ export const customerTicketsService = {
   // ==========================================
   // CUSTOM COURIER PARTNER MANAGEMENT SERVICES
   // ==========================================
-  async getCustomCourierPartners(): Promise<CustomCourierPartnerRecord[]> {
-    const { data, error } = await supabase
-      .from('ticket_courier_partners')
-      .select('*')
-      .eq('active', true)
-      .order('name', { ascending: true });
-
-    if (error) {
-      console.warn('Could not fetch ticket_courier_partners:', error.message);
-      return [];
+  async getCustomCourierPartners(options?: { force?: boolean }): Promise<CustomCourierPartnerRecord[]> {
+    const force = options?.force ?? false;
+    if (!force && cachedCustomCouriers && (Date.now() - cachedCustomCouriers.fetchedAt) < METADATA_CACHE_TTL_MS) {
+      return cachedCustomCouriers.data;
+    }
+    if (!force && inFlightCustomCouriers) {
+      return inFlightCustomCouriers;
     }
 
-    return (data || []).map((d: any) => ({
-      id: d.id,
-      name: d.name,
-      description: d.description,
-      active: d.active,
-      created_at: d.created_at
-    }));
+    const fetchPromise = runWithTimeout<CustomCourierPartnerRecord[]>(async (signal) => {
+      const { data, error } = await supabase
+        .from('ticket_courier_partners')
+        .select('*')
+        .eq('active', true)
+        .order('name', { ascending: true })
+        .abortSignal(signal);
+
+      if (error) throw error;
+
+      const list = (data || []).map((d: any) => ({
+        id: d.id,
+        name: d.name,
+        description: d.description,
+        active: d.active,
+        created_at: d.created_at
+      }));
+      cachedCustomCouriers = { data: list, fetchedAt: Date.now() };
+      return list;
+    }, 'fetch custom courier partners', 10000)
+      .catch((err: any) => {
+        console.warn('[CustomerTickets] Could not fetch ticket_courier_partners:', err?.message || err);
+        return [];
+      })
+      .finally(() => {
+        if (inFlightCustomCouriers === fetchPromise) {
+          inFlightCustomCouriers = null;
+        }
+      });
+
+    inFlightCustomCouriers = fetchPromise;
+    return fetchPromise;
   },
 
   async addCustomCourierPartner(name: string, description?: string): Promise<CustomCourierPartnerRecord> {
@@ -727,6 +1334,7 @@ export const customerTicketsService = {
       throw error;
     }
 
+    cachedCustomCouriers = null;
     return {
       id: data.id,
       name: data.name,

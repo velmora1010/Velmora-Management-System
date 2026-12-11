@@ -1,7 +1,9 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useEffect, useCallback, useContext, useSyncExternalStore } from 'react';
 import { supabase } from '../../lib/supabase';
+import { AuthContext } from '../../contexts/AuthContext';
 import { SUPABASE_TABLES } from '../../config/supabaseTables';
 import { fetchAllPaginated } from '../../modules/finance/services/supabasePaginationUtils';
+import { sharedCreditStore } from '../../modules/finance/services/financeSharedStore';
 import { normalizeCreditCategoryFields } from '../../modules/finance/services/creditCategoryUtils';
 import { normalizePathLevel5Values } from '../../modules/finance/services/expenseCategoryPathUtils';
 
@@ -37,99 +39,108 @@ export interface CreditImport {
   created_at: string;
 }
 
-export const useCredits = () => {
-  const [credits, setCredits] = useState<FinanceCredit[]>([]);
-  const [imports, setImports] = useState<CreditImport[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isLoadingImports, setIsLoadingImports] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+export interface UseCreditsOptions {
+  autoFetch?: boolean;
+}
 
-  const fetchCredits = useCallback(async () => {
-    setError(null);
-    try {
-      console.log('Loading', SUPABASE_TABLES.creditsRow, '...');
-      let fetchResult: any[] = [];
-      try {
-        fetchResult = await fetchAllPaginated((from, to) =>
-          supabase
-            .from(SUPABASE_TABLES.creditsRow)
-            .select('*')
-            .eq('status', 'active')
-            .order('transaction_date', { ascending: false })
-            .order('id', { ascending: false })
-            .range(from, to)
-        );
-      } catch (fetchErr: any) {
-        if (fetchErr?.code === '42703') {
-          fetchResult = await fetchAllPaginated((from, to) =>
-            supabase
-              .from(SUPABASE_TABLES.creditsRow)
-              .select('*')
-              .order('transaction_date', { ascending: false })
-              .order('id', { ascending: false })
-              .range(from, to)
-          );
-        } else {
-          console.error('credits_row fetch error:', fetchErr?.message);
-          throw fetchErr;
-        }
-      }
-
-      const activeCredits = fetchResult
-        .filter(e => e.status !== 'archived')
-        .map(e => normalizeCreditCategoryFields(e));
-      setCredits(activeCredits);
-    } catch (e: unknown) {
-      console.error('Failed to load credits:', e);
-      setError(e instanceof Error ? e.message : 'Failed to load credits');
-    } finally {
-      setIsLoading(false);
+const fetchCreditsFromDb = async (): Promise<FinanceCredit[]> => {
+  console.log('Loading', SUPABASE_TABLES.creditsRow, '...');
+  let fetchResult: any[] = [];
+  try {
+    fetchResult = await fetchAllPaginated((from, to) =>
+      supabase
+        .from(SUPABASE_TABLES.creditsRow)
+        .select('*')
+        .eq('status', 'active')
+        .order('transaction_date', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to)
+    );
+  } catch (fetchErr: any) {
+    if (fetchErr?.code === '42703') {
+      fetchResult = await fetchAllPaginated((from, to) =>
+        supabase
+          .from(SUPABASE_TABLES.creditsRow)
+          .select('*')
+          .order('transaction_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to)
+      );
+    } else {
+      console.error('credits_row fetch error:', fetchErr?.message);
+      throw fetchErr;
     }
+  }
+
+  return fetchResult
+    .filter(e => e.status !== 'archived')
+    .map(e => normalizeCreditCategoryFields(e));
+};
+
+const fetchCreditImportsFromDb = async (): Promise<CreditImport[]> => {
+  const { data, error: fetchError } = await supabase
+    .from(SUPABASE_TABLES.creditImports)
+    .select('*')
+    .neq('import_status', 'archived')
+    .order('created_at', { ascending: false });
+
+  if (fetchError) {
+    const retry = await supabase
+      .from(SUPABASE_TABLES.creditImports)
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (retry.error) throw retry.error;
+    return (retry.data || []).filter((i: any) => i.import_status !== 'archived');
+  }
+  return (data || []).filter((i: any) => i.import_status !== 'archived');
+};
+
+export const useCredits = (options: UseCreditsOptions = {}) => {
+  const autoFetch = options.autoFetch ?? true;
+  const auth = useContext(AuthContext);
+  const authUserId = auth?.user?.id ?? null;
+
+  const snapshot = useSyncExternalStore(
+    sharedCreditStore.subscribe,
+    sharedCreditStore.getSnapshot,
+    sharedCreditStore.getSnapshot
+  );
+
+  const credits = snapshot.credits;
+  const imports = snapshot.imports;
+  const isLoading = snapshot.isLoading || (autoFetch && !snapshot.creditsLoaded && !snapshot.error);
+  const isLoadingImports = snapshot.isLoadingImports;
+  const error = snapshot.error;
+  const setCredits = sharedCreditStore.updateCredits;
+
+  const fetchCredits = useCallback(async (force: boolean = false) => {
+    await sharedCreditStore.loadCredits(fetchCreditsFromDb, force);
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      fetchCredits();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [fetchCredits]);
+    sharedCreditStore.syncAuthUser(authUserId);
+    if (!autoFetch) return;
+    void fetchCredits(false);
+  }, [authUserId, autoFetch, fetchCredits]);
 
   const refreshCredits = useCallback(async () => {
-    setIsLoading(true);
-    await fetchCredits();
+    await fetchCredits(true);
   }, [fetchCredits]);
 
-  const fetchImports = useCallback(async () => {
-    setIsLoadingImports(true);
+  const fetchImports = useCallback(async (force: boolean = true) => {
     try {
-      const { data, error: fetchError } = await supabase
-        .from(SUPABASE_TABLES.creditImports)
-        .select('*')
-        .neq('import_status', 'archived')
-        .order('created_at', { ascending: false });
-
-      if (fetchError) {
-        const retry = await supabase
-          .from(SUPABASE_TABLES.creditImports)
-          .select('*')
-          .order('created_at', { ascending: false });
-        if (retry.error) throw retry.error;
-        const activeOnly = (retry.data || []).filter((i: any) => i.import_status !== 'archived');
-        setImports(activeOnly);
-      } else {
-        const activeOnly = (data || []).filter((i: any) => i.import_status !== 'archived');
-        setImports(activeOnly);
-      }
+      await sharedCreditStore.loadImports(fetchCreditImportsFromDb, force);
     } catch (e: unknown) {
       console.error('Failed to load credit imports:', e);
-    } finally {
-      setIsLoadingImports(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchImports();
-  }, [fetchImports]);
+    if (!autoFetch) return;
+    void sharedCreditStore.loadImports(fetchCreditImportsFromDb, false).catch((e: unknown) => {
+      console.error('Failed to load credit imports:', e);
+    });
+  }, [authUserId, autoFetch]);
 
   const uploadBatch = async (
     file_name: string,

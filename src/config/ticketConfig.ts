@@ -33,7 +33,7 @@ export const DEFAULT_ISSUE_TYPES: DefaultIssueType[] = [
   'Payment Issue'
 ];
 
-export const DEFAULT_SUB_OPTIONS_MAP: Record<DefaultIssueType, string[]> = {
+export const DEFAULT_SUB_OPTIONS_MAP: Record<string, string[]> = {
   'Transport Issue': [
     'Courier Delay',
     'Shipment Not Moving',

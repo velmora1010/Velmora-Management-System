@@ -1,13 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, AlertCircle, Clock, Eye, CheckCircle2, X, Edit, FileText, Calendar as CalendarIcon, Download, Upload, Trash2, RefreshCw, AlertTriangle, Check, PackageCheck } from 'lucide-react';
+import { Search, AlertCircle, Clock, Eye, CheckCircle2, X, Edit, FileText, Calendar as CalendarIcon, Download, Upload, Trash2, RefreshCw, AlertTriangle, Check, PackageCheck, Loader, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Card } from '../../components/ui/Card';
 import type { CustomerTicket, CustomIssueTypeRecord } from '../../types/customer-tickets';
-import { customerTicketsService, downloadFileBlob } from '../../services/customerTicketsService';
+import { customerTicketsService, DEFAULT_TICKETS_PAGE_SIZE, downloadFileBlob, type TicketErrorState } from '../../services/customerTicketsService';
+import type { TicketListFilters } from '../../contexts/CustomerTicketsContext';
 import { DEFAULT_ISSUE_TYPES, getSubIssueLabel, isResendProductTicket } from '../../config/ticketConfig';
 import { DateRangePickerModal, DateRange } from '../../components/ui/DateRangePickerModal';
 import { ConfirmResolutionModal } from './ConfirmResolutionModal';
+import { TicketLoadErrorState } from '../../components/customer-tickets/TicketLoadErrorState';
 import toast from 'react-hot-toast';
+
+const PAGE_SIZE = DEFAULT_TICKETS_PAGE_SIZE;
 
 interface TicketListProps {
   tickets: CustomerTicket[];
@@ -15,6 +19,17 @@ interface TicketListProps {
   subtitle: string;
   emptyMessage: string;
   showResolutionFilter?: boolean;
+  loading?: boolean;
+  isRefreshing?: boolean;
+  error?: TicketErrorState | null;
+  hasLoadedOnce?: boolean;
+  serverSide?: boolean;
+  totalCount?: number;
+  serverPage?: number;
+  serverTotalPages?: number;
+  initialFilters?: TicketListFilters;
+  onQueryChange?: (filters: TicketListFilters) => void;
+  onRetry?: () => void;
   onTicketUpdated?: () => void;
 }
 
@@ -24,16 +39,46 @@ export const TicketList: React.FC<TicketListProps> = ({
   subtitle, 
   emptyMessage,
   showResolutionFilter,
+  loading = false,
+  isRefreshing = false,
+  error = null,
+  hasLoadedOnce = true,
+  serverSide = false,
+  totalCount,
+  serverPage,
+  serverTotalPages,
+  initialFilters,
+  onQueryChange,
+  onRetry,
   onTicketUpdated 
 }) => {
   const navigate = useNavigate();
-  const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [issueFilter, setIssueFilter] = useState('');
-  const [priorityFilter, setPriorityFilter] = useState('');
-  const [resolutionFilter, setResolutionFilter] = useState('');
-  const [dateRange, setDateRange] = useState<DateRange | null>(null);
+  const [searchTerm, setSearchTerm] = useState(initialFilters?.search ?? '');
+  const [debouncedSearch, setDebouncedSearch] = useState(initialFilters?.search ?? '');
+  const [statusFilter, setStatusFilter] = useState(initialFilters?.status ?? '');
+  const [issueFilter, setIssueFilter] = useState(initialFilters?.issueType ?? '');
+  const [priorityFilter, setPriorityFilter] = useState(initialFilters?.priority ?? '');
+  const [resolutionFilter, setResolutionFilter] = useState(initialFilters?.resolutionFilter ?? '');
+  const [dateRange, setDateRange] = useState<DateRange | null>(initialFilters?.dateRange ?? null);
   const [showDatePicker, setShowDatePicker] = useState(false);
+  const [currentPage, setCurrentPage] = useState(initialFilters?.page ?? 1);
+
+  // Debounce search term for server-side queries
+  useEffect(() => {
+    if (!serverSide) {
+      setDebouncedSearch(searchTerm);
+      return;
+    }
+    const trimmed = searchTerm.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchTerm, serverSide]);
 
   // Custom Categories
   const [customIssueTypes, setCustomIssueTypes] = useState<CustomIssueTypeRecord[]>([]);
@@ -49,66 +94,106 @@ export const TicketList: React.FC<TicketListProps> = ({
   const [showConfirmDialog, setShowConfirmDialog] = useState(false);
 
   useEffect(() => {
-    loadCustomCategories();
+    let isMounted = true;
+    customerTicketsService.getCustomCategories().then(({ customIssueTypes: cTypes }) => {
+      if (isMounted) setCustomIssueTypes(cTypes);
+    }).catch(() => {});
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
-  const loadCustomCategories = async () => {
-    const { customIssueTypes: cTypes } = await customerTicketsService.getCustomCategories();
-    setCustomIssueTypes(cTypes);
-  };
+  // Trigger server-side fetch when filters or page change
+  useEffect(() => {
+    if (!serverSide || !onQueryChange) return;
+    onQueryChange({
+      page: currentPage,
+      pageSize: PAGE_SIZE,
+      search: debouncedSearch,
+      status: statusFilter,
+      issueType: issueFilter,
+      priority: priorityFilter,
+      resolutionFilter,
+      dateRange,
+    });
+  }, [serverSide, onQueryChange, currentPage, debouncedSearch, statusFilter, issueFilter, priorityFilter, resolutionFilter, dateRange]);
 
   // Combine Issue Types (Defaults + Custom, deduplicated case-insensitively and null-safe)
-  const availableIssueTypes: string[] = [...DEFAULT_ISSUE_TYPES];
-  customIssueTypes.forEach(c => {
-    if (c?.name && !availableIssueTypes.some(d => d && d.toLowerCase() === c.name.toLowerCase())) {
-      availableIssueTypes.push(c.name);
-    }
-  });
+  const availableIssueTypes = useMemo(() => {
+    const types: string[] = [...DEFAULT_ISSUE_TYPES];
+    customIssueTypes.forEach(c => {
+      if (c?.name && !types.some(d => d && d.toLowerCase() === c.name.toLowerCase())) {
+        types.push(c.name);
+      }
+    });
+    return types;
+  }, [customIssueTypes]);
 
-  // Centralized null-safe string normalizer for searching
+  // Centralized null-safe string normalizer for client-side fallback mode
   const safeStr = (val: any): string => (val ?? '').toString().toLowerCase().trim();
 
-  const filteredTickets = tickets.filter(ticket => {
-    const q = searchTerm.toLowerCase().trim();
-    const matchesSearch = !q || (
-      safeStr(ticket.ticketId).includes(q) ||
-      safeStr(ticket.customerName).includes(q) ||
-      safeStr(ticket.orderId).includes(q) ||
-      safeStr(ticket.awbNumber).includes(q) ||
-      safeStr(ticket.phoneNumber).includes(q) ||
-      safeStr(ticket.courierPartner).includes(q) ||
-      safeStr(ticket.platform).includes(q) ||
-      safeStr(ticket.subIssue).includes(q) ||
-      safeStr(ticket.issueType).includes(q) ||
-      safeStr(ticket.issueDescription).includes(q) ||
-      safeStr(ticket.state).includes(q) ||
-      safeStr(ticket.city).includes(q)
-    );
+  const filteredTickets = useMemo(() => {
+    if (serverSide) return tickets;
+    return tickets.filter(ticket => {
+      const q = searchTerm.toLowerCase().trim();
+      const matchesSearch = !q || (
+        safeStr(ticket.ticketId).includes(q) ||
+        safeStr(ticket.customerName).includes(q) ||
+        safeStr(ticket.orderId).includes(q) ||
+        safeStr(ticket.awbNumber).includes(q) ||
+        safeStr(ticket.phoneNumber).includes(q) ||
+        safeStr(ticket.courierPartner).includes(q) ||
+        safeStr(ticket.platform).includes(q) ||
+        safeStr(ticket.subIssue).includes(q) ||
+        safeStr(ticket.issueType).includes(q) ||
+        safeStr(ticket.issueDescription).includes(q) ||
+        safeStr(ticket.state).includes(q) ||
+        safeStr(ticket.city).includes(q)
+      );
       
-    const matchesStatus = statusFilter ? ticket.status === statusFilter : true;
-    const matchesIssue = issueFilter ? ticket.issueType === issueFilter : true;
-    const matchesPriority = priorityFilter ? ticket.priority === priorityFilter : true;
+      const matchesStatus = statusFilter ? ticket.status === statusFilter : true;
+      const matchesIssue = issueFilter ? ticket.issueType === issueFilter : true;
+      const matchesPriority = priorityFilter ? ticket.priority === priorityFilter : true;
 
-    // Resolution Filter Match (Resolution Required: Resend Product vs Refund Amount)
-    let matchesResolution = true;
-    if (resolutionFilter === 'Resend Product') {
-      matchesResolution = isResendProductTicket(ticket);
-    } else if (resolutionFilter === 'Refund Amount') {
-      const sub = (ticket.subIssue || '').trim().toLowerCase();
-      matchesResolution = (sub === 'refund amount' || sub.startsWith('refund')) && !isResendProductTicket(ticket);
-    }
+      // Resolution Filter Match (Resolution Required: Resend Product vs Refund Amount)
+      let matchesResolution = true;
+      if (resolutionFilter === 'Resend Product') {
+        matchesResolution = isResendProductTicket(ticket);
+      } else if (resolutionFilter === 'Refund Amount') {
+        const sub = (ticket.subIssue || '').trim().toLowerCase();
+        matchesResolution = (sub === 'refund amount' || sub.startsWith('refund')) && !isResendProductTicket(ticket);
+      }
 
-    // Date Range Match
-    let matchesDate = true;
-    if (dateRange && dateRange.startDate) {
-      const ticketTime = new Date(ticket.createdAt).getTime();
-      const startTime = dateRange.startDate.getTime();
-      const endTime = dateRange.endDate ? dateRange.endDate.getTime() : startTime;
-      matchesDate = ticketTime >= startTime && ticketTime <= endTime;
-    }
+      // Date Range Match
+      let matchesDate = true;
+      if (dateRange && dateRange.startDate) {
+        const ticketTime = new Date(ticket.createdAt).getTime();
+        const startTime = dateRange.startDate.getTime();
+        const endTime = dateRange.endDate ? dateRange.endDate.getTime() : startTime;
+        matchesDate = ticketTime >= startTime && ticketTime <= endTime;
+      }
 
-    return matchesSearch && matchesStatus && matchesIssue && matchesPriority && matchesResolution && matchesDate;
-  });
+      return matchesSearch && matchesStatus && matchesIssue && matchesPriority && matchesResolution && matchesDate;
+    });
+  }, [serverSide, tickets, searchTerm, statusFilter, issueFilter, priorityFilter, resolutionFilter, dateRange]);
+
+  // Reset page to 1 when filters change
+  const handleFilterChange = <T,>(setter: React.Dispatch<React.SetStateAction<T>>, value: T) => {
+    setCurrentPage(1);
+    setter(value);
+  };
+
+  const effectiveTotalCount = serverSide ? (totalCount ?? tickets.length) : filteredTickets.length;
+  const effectivePage = serverSide ? (serverPage ?? currentPage) : currentPage;
+  const totalPages = serverSide
+    ? Math.max(1, serverTotalPages ?? Math.ceil(effectiveTotalCount / PAGE_SIZE))
+    : Math.max(1, Math.ceil(filteredTickets.length / PAGE_SIZE));
+
+  const paginatedTickets = useMemo(() => {
+    if (serverSide) return tickets;
+    const start = (currentPage - 1) * PAGE_SIZE;
+    return filteredTickets.slice(start, start + PAGE_SIZE);
+  }, [serverSide, tickets, filteredTickets, currentPage]);
 
   const formatAmount = (val?: number | null) => {
     if (val === undefined || val === null || isNaN(Number(val))) return null;
@@ -309,7 +394,28 @@ export const TicketList: React.FC<TicketListProps> = ({
           <h1 className="text-2xl font-bold text-white">{title}</h1>
           <p className="text-muted text-sm mt-1">{subtitle}</p>
         </div>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={loading || isRefreshing}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-card border border-border text-sm font-medium text-muted hover:text-white hover:border-primary/40 transition-colors cursor-pointer disabled:opacity-60"
+            title="Refresh tickets"
+          >
+            <RefreshCw size={15} className={(loading || isRefreshing) ? 'animate-spin text-primary' : ''} />
+            <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+          </button>
+        )}
       </div>
+
+      {error && hasLoadedOnce && onRetry && (
+        <TicketLoadErrorState
+          error={error}
+          compact
+          onRetry={onRetry}
+          isRetrying={isRefreshing}
+        />
+      )}
 
       <Card className="p-4 flex flex-col lg:flex-row gap-4">
         <div className="relative flex-1">
@@ -318,7 +424,7 @@ export const TicketList: React.FC<TicketListProps> = ({
             type="text"
             placeholder="Search by Name, Order ID, AWB, Phone, Sub-Issue..."
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => handleFilterChange(setSearchTerm, e.target.value)}
             className="w-full bg-background border border-border rounded-xl pl-10 pr-4 py-2 text-white text-sm focus:border-primary outline-none"
           />
         </div>
@@ -327,7 +433,7 @@ export const TicketList: React.FC<TicketListProps> = ({
           {/* Status Filter */}
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => handleFilterChange(setStatusFilter, e.target.value)}
             className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none"
           >
             <option value="">All Statuses</option>
@@ -343,7 +449,7 @@ export const TicketList: React.FC<TicketListProps> = ({
           {/* Issue Filter */}
           <select
             value={issueFilter}
-            onChange={(e) => setIssueFilter(e.target.value)}
+            onChange={(e) => handleFilterChange(setIssueFilter, e.target.value)}
             className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none"
           >
             <option value="">All Issues</option>
@@ -355,7 +461,7 @@ export const TicketList: React.FC<TicketListProps> = ({
           {/* Priority Filter */}
           <select
             value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
+            onChange={(e) => handleFilterChange(setPriorityFilter, e.target.value)}
             className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none cursor-pointer"
           >
             <option value="">All Priorities</option>
@@ -369,7 +475,7 @@ export const TicketList: React.FC<TicketListProps> = ({
           {(showResolutionFilter || title === 'Resolved Tickets') && (
             <select
               value={resolutionFilter}
-              onChange={(e) => setResolutionFilter(e.target.value)}
+              onChange={(e) => handleFilterChange(setResolutionFilter, e.target.value)}
               className="bg-background border border-border rounded-xl px-4 py-2 text-white text-sm focus:border-primary outline-none cursor-pointer"
               title="Filter by Resolution Type"
             >
@@ -386,7 +492,10 @@ export const TicketList: React.FC<TicketListProps> = ({
               <span>{getDateFilterLabel()}</span>
               <button
                 type="button"
-                onClick={() => setDateRange(null)}
+                onClick={() => {
+                  setCurrentPage(1);
+                  setDateRange(null);
+                }}
                 className="ml-1 text-primary/70 hover:text-white transition-colors"
                 title="Clear Date Filter"
               >
@@ -407,7 +516,19 @@ export const TicketList: React.FC<TicketListProps> = ({
       </Card>
 
       <div className="grid gap-4">
-        {filteredTickets.length === 0 ? (
+        {loading ? (
+          <Card className="p-12 text-center flex flex-col items-center justify-center text-muted">
+            <Loader size={32} className="animate-spin text-primary mb-3" />
+            <p className="text-sm">Loading {title.toLowerCase()}...</p>
+          </Card>
+        ) : error && !hasLoadedOnce ? (
+          <TicketLoadErrorState
+            error={error}
+            title={`Unable to Load ${title}`}
+            onRetry={onRetry || (() => {})}
+            isRetrying={loading || isRefreshing}
+          />
+        ) : filteredTickets.length === 0 ? (
           <Card className="p-12 text-center flex flex-col items-center text-muted">
             <AlertCircle size={48} className="mb-4 opacity-50" />
             <p>
@@ -417,7 +538,8 @@ export const TicketList: React.FC<TicketListProps> = ({
             </p>
           </Card>
         ) : (
-          filteredTickets.map(ticket => {
+          <>
+            {paginatedTickets.map(ticket => {
             const isResendDelivered = ticket.status === 'Resolved' && isResendProductTicket(ticket);
             return (
               <Card 
@@ -522,9 +644,36 @@ export const TicketList: React.FC<TicketListProps> = ({
               </div>
             </Card>
           );
-        })
-      )}
-    </div>
+        })}
+            {totalPages > 1 && (
+              <div className="flex items-center justify-between pt-2 text-xs text-muted">
+                <span>
+                  Showing {(effectivePage - 1) * PAGE_SIZE + 1}–{Math.min(effectivePage * PAGE_SIZE, effectiveTotalCount)} of {effectiveTotalCount} tickets
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={effectivePage <= 1 || isRefreshing}
+                    onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-card border border-border text-white hover:border-primary/50 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft size={14} /> Previous
+                  </button>
+                  <span className="px-2 font-medium text-white">Page {effectivePage} / {totalPages}</span>
+                  <button
+                    type="button"
+                    disabled={effectivePage >= totalPages || isRefreshing}
+                    onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-card border border-border text-white hover:border-primary/50 disabled:opacity-40 cursor-pointer"
+                  >
+                    Next <ChevronRight size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
 
       {/* VIEW TICKET DETAILS MODAL */}
       {viewingTicket && (
@@ -937,6 +1086,7 @@ export const TicketList: React.FC<TicketListProps> = ({
           initialRange={dateRange}
           onClose={() => setShowDatePicker(false)}
           onApply={(range) => {
+            setCurrentPage(1);
             setDateRange(range);
             setShowDatePicker(false);
           }}

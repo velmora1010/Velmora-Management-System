@@ -31,7 +31,7 @@ export const FinanceOverview: React.FC = () => {
 
   // 1. Existing Data Hooks
   const { bills, isLoading: isBillsLoading, refreshBills } = useBills();
-  const { expenses, isLoading: isExpensesLoading, refreshExpenses } = useExpenses();
+  const { expenses, isLoading: isExpensesLoading, refreshExpenses } = useExpenses({ includeCategoryPaths: false });
   const { credits, isLoading: isCreditsLoading, refreshCredits } = useCredits();
   const { data: poRecords, totalCount: poCount, isLoading: isPOLoading, fetchHistory: refreshPO } = usePOHistory(5);
 

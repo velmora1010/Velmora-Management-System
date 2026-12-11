@@ -29,11 +29,6 @@ export const DateRangePickerModal: React.FC<DateRangePickerModalProps> = ({
   onClose,
   onApply
 }) => {
-  // If explicitly closed via prop, do not render
-  if (isOpen !== undefined && !isOpen) {
-    return null;
-  }
-
   const now = new Date();
 
   // DRAFT STATES (Stores dates currently being selected inside the modal)
@@ -284,6 +279,10 @@ export const DateRangePickerModal: React.FC<DateRangePickerModalProps> = ({
       );
     });
   };
+
+  if (isOpen !== undefined && !isOpen) {
+    return null;
+  }
 
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">

@@ -37,7 +37,7 @@ const suggestKeyword = (notes: string | null | undefined): string => {
 };
 
 export const CreditCardEditor = ({ credit, formId, onClose, onSuccess }: CreditCardEditorProps) => {
-  const { updateCredit } = useCredits();
+  const { updateCredit } = useCredits({ autoFetch: false });
   const [error, setError] = useState<string | null>(null);
 
   const [saveAsRule, setSaveAsRule] = useState(false);

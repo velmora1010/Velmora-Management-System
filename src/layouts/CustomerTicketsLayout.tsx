@@ -1,95 +1,61 @@
-import { useState, useEffect } from 'react';
+import { useEffect } from 'react';
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import { Ticket, ListTodo, CheckCircle2, LayoutDashboard, ChevronLeft, PackageCheck, Plus } from 'lucide-react';
-import { supabase } from '../lib/supabase';
-import { isResendProductTicket } from '../config/ticketConfig';
 import { ErrorBoundary } from '../components/system/ErrorBoundary';
+import { CustomerTicketsProvider, useCustomerTickets } from '../contexts/CustomerTicketsContext';
 
-export const CustomerTicketsLayout = () => {
+const CustomerTicketsLayoutContent = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const { countsSlice, dashboardSlice, listSlices, loadCounts } = useCustomerTickets();
 
-  const [openCount, setOpenCount] = useState(0);
-  const [resendCount, setResendCount] = useState(0);
-  const [resolvedCount, setResolvedCount] = useState(0);
-
-  const fetchCounts = async () => {
-    try {
-      const { data: openData } = await supabase
-        .from('customer_tickets')
-        .select('issue_type, sub_issue')
-        .neq('status', 'Resolved');
-
-      const { count: resolved } = await supabase
-        .from('customer_tickets')
-        .select('*', { count: 'exact', head: true })
-        .eq('status', 'Resolved');
-
-      const totalActive = (openData || []).length;
-      const resend = (openData || []).filter(t => isResendProductTicket({ issueType: t.issue_type, subIssue: t.sub_issue })).length;
-      const normalOpen = totalActive - resend;
-
-      setOpenCount(normalOpen > 0 ? normalOpen : 0);
-      setResendCount(resend || 0);
-      setResolvedCount(resolved || 0);
-    } catch (err) {
-      console.error('Failed to fetch ticket counts from Supabase:', err);
-    }
-  };
-
+  // Dashboard already hydrates exact counts in its single lightweight 8-column query.
+  // For non-dashboard entry routes, fetch counts independently via zero-row HEAD queries.
   useEffect(() => {
-    fetchCounts();
+    if (!location.pathname.startsWith('/tickets/dashboard')) {
+      loadCounts();
+    }
+  }, [location.pathname, loadCounts]);
 
-    const handleTicketsUpdated = () => {
-      fetchCounts();
-    };
-    window.addEventListener('customer_tickets_updated', handleTicketsUpdated);
-
-    // Subscribe to changes on customer_tickets table to update counts in real time
-    const channelName = `customer-tickets-changes-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'customer_tickets',
-        },
-        () => {
-          fetchCounts();
-        }
-      )
-      .subscribe();
-
-    return () => {
-      window.removeEventListener('customer_tickets_updated', handleTicketsUpdated);
-      supabase.removeChannel(channel);
-    };
-  }, []);
+  const formatBadgeCount = (category: 'open' | 'resend' | 'resolved') => {
+    // If this category's own unfiltered list has loaded, its exact count is already synced into countsSlice
+    if (countsSlice.hasLoadedOnce) return countsSlice.counts[category];
+    if (listSlices[category].hasLoadedOnce && listSlices[category].totalCount >= 0) {
+      const p = listSlices[category].lastParams;
+      const unfiltered = !p.search && !p.status && !p.issueType && !p.priority && !p.courierPartner && !p.resolutionFilter && !p.dateRange?.startDate;
+      if (unfiltered) return listSlices[category].totalCount;
+    }
+    if (countsSlice.loading || (location.pathname.startsWith('/tickets/dashboard') && dashboardSlice.loading)) {
+      return '...';
+    }
+    if (countsSlice.error || (location.pathname.startsWith('/tickets/dashboard') && dashboardSlice.error)) {
+      return '—';
+    }
+    return '...';
+  };
 
   const navigation = [
     { name: 'Dashboard', href: '/tickets/dashboard', icon: LayoutDashboard },
-    { 
-      name: 'Open Tickets', 
-      href: '/tickets/open', 
-      icon: ListTodo, 
-      count: openCount, 
-      badgeColor: 'bg-rose-500/20 text-rose-400 border border-rose-500/30' 
+    {
+      name: 'Open Tickets',
+      href: '/tickets/open',
+      icon: ListTodo,
+      count: formatBadgeCount('open'),
+      badgeColor: 'bg-rose-500/20 text-rose-400 border border-rose-500/30',
     },
-    { 
-      name: 'Resend Products', 
-      href: '/tickets/resend', 
-      icon: PackageCheck, 
-      count: resendCount, 
-      badgeColor: 'bg-amber-500/20 text-amber-400 border border-amber-500/30' 
+    {
+      name: 'Resend Products',
+      href: '/tickets/resend',
+      icon: PackageCheck,
+      count: formatBadgeCount('resend'),
+      badgeColor: 'bg-amber-500/20 text-amber-400 border border-amber-500/30',
     },
-    { 
-      name: 'Resolved Tickets', 
-      href: '/tickets/resolved', 
-      icon: CheckCircle2, 
-      count: resolvedCount, 
-      badgeColor: 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' 
+    {
+      name: 'Resolved Tickets',
+      href: '/tickets/resolved',
+      icon: CheckCircle2,
+      count: formatBadgeCount('resolved'),
+      badgeColor: 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30',
     },
   ];
 
@@ -124,7 +90,12 @@ export const CustomerTicketsLayout = () => {
 
             <button
               onClick={() => {
-                if (location.pathname.startsWith('/tickets/open') || location.pathname.startsWith('/tickets/dashboard') || location.pathname.startsWith('/tickets/resolved') || location.pathname.startsWith('/tickets/resend')) {
+                if (
+                  location.pathname.startsWith('/tickets/open') ||
+                  location.pathname.startsWith('/tickets/dashboard') ||
+                  location.pathname.startsWith('/tickets/resolved') ||
+                  location.pathname.startsWith('/tickets/resend')
+                ) {
                   navigate('/');
                 } else {
                   navigate('/tickets/open');
@@ -175,5 +146,13 @@ export const CustomerTicketsLayout = () => {
         </ErrorBoundary>
       </div>
     </div>
+  );
+};
+
+export const CustomerTicketsLayout = () => {
+  return (
+    <CustomerTicketsProvider>
+      <CustomerTicketsLayoutContent />
+    </CustomerTicketsProvider>
   );
 };
