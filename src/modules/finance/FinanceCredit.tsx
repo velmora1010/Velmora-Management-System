@@ -9,6 +9,7 @@ import { CreditCardEditor } from './CreditCardEditor';
 import { CreditAnalytics } from './CreditAnalytics';
 import { ExpenseDateRangePicker } from './components/ExpenseDateRangePicker';
 import { matchesExpenseDateRange, type DateRangeValue } from './services/expenseDateRangeUtils';
+import { matchesCreditSearch } from './services/creditCategoryUtils';
 import toast from 'react-hot-toast';
 
 export const FinanceCredit = () => {
@@ -91,17 +92,7 @@ export const FinanceCredit = () => {
 
       // Search Query
       if (!searchQuery) return true;
-      const q = searchQuery.toLowerCase();
-      const resolvedDept = (credit.main_category || '-').toLowerCase();
-      const resolvedSection = (credit.sub_category1 || '-').toLowerCase();
-
-      return (
-        resolvedDept.includes(q) ||
-        resolvedSection.includes(q) ||
-        (credit.sub_category2 || '').toLowerCase().includes(q) ||
-        (credit.source || '').toLowerCase().includes(q) ||
-        (credit.notes || '').toLowerCase().includes(q)
-      );
+      return matchesCreditSearch(credit, searchQuery);
     });
 
     // Sort by transaction_date descending (newest first)

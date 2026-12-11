@@ -1,50 +1,48 @@
-import { useState, useMemo } from 'react';
+import { useState } from 'react';
 import { Plus, Trash2, Edit2, Power, PowerOff, Save, X } from 'lucide-react';
 import { useCreditRules } from '../../hooks/finance/useCreditRules';
-import { useFinanceCategories } from '../../hooks/finance/useFinanceCategories';
 import { ConfirmModal } from '../../components/ui/ConfirmModal';
 import { CreditRule } from '../../utils/rules/CreditRuleEngine';
+import { CategoryPathSelector, validateCategoryPathHierarchy } from './components/CategoryPathSelector';
+import { normalizePathLevel5Values, type ExpenseCategoryPath } from './services/expenseCategoryPathUtils';
+import { formatCreditSubcategoryDisplay } from './services/creditCategoryUtils';
 import toast from 'react-hot-toast';
 
 export const CreditRules = () => {
   const { rules, isLoading: rulesLoading, saveRule, deleteRule, toggleRuleActive } = useCreditRules();
-  const { categories, isLoading: catLoading } = useFinanceCategories();
 
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  
+
   const [formData, setFormData] = useState<Partial<CreditRule & { is_active: boolean }>>({
     keyword: '',
     main_category: '',
     sub_category1: '',
     sub_category2: '',
+    sub_category3: null,
+    sub_category3_values: [],
     priority: 100,
     is_active: true
   });
 
   const [ruleToDelete, setRuleToDelete] = useState<string | null>(null);
 
-  // Cascading Categories from master tree
-  const departments = useMemo(() => Array.from(new Set(categories.map(c => c.main).filter(Boolean))) as string[], [categories]);
-  
-  const currentSections = useMemo(() => {
-    if (!formData.main_category) return [];
-    return Array.from(new Set(categories.filter(c => c.main === formData.main_category).map(c => c.sub1).filter(Boolean))) as string[];
-  }, [categories, formData.main_category]);
+  const categoryPathValue: ExpenseCategoryPath = {
+    main_category: formData.main_category || '',
+    sub_category1: formData.sub_category1 || '',
+    sub_category2: formData.sub_category2 || null,
+    sub_category3: formData.sub_category3 || null,
+    sub_category3_values: normalizePathLevel5Values(formData.sub_category3_values),
+  };
 
-  const currentSub2s = useMemo(() => {
-    if (!formData.main_category || !formData.sub_category1) return [];
-    return Array.from(new Set(
-      categories.filter(c => c.main === formData.main_category && c.sub1 === formData.sub_category1).map(c => c.sub2).filter(Boolean)
-    )) as string[];
-  }, [categories, formData.main_category, formData.sub_category1]);
-
-  const handleEdit = (rule: any) => {
+  const handleEdit = (rule: CreditRule & { is_active?: boolean }) => {
     setFormData({
       keyword: rule.keyword,
       main_category: rule.main_category || '',
       sub_category1: rule.sub_category1 || '',
       sub_category2: rule.sub_category2 || '',
+      sub_category3: rule.sub_category3 || null,
+      sub_category3_values: normalizePathLevel5Values(rule.sub_category3_values),
       priority: rule.priority,
       is_active: rule.is_active
     });
@@ -58,6 +56,8 @@ export const CreditRules = () => {
       main_category: '',
       sub_category1: '',
       sub_category2: '',
+      sub_category3: null,
+      sub_category3_values: [],
       priority: 100,
       is_active: true
     });
@@ -69,6 +69,13 @@ export const CreditRules = () => {
     if (!formData.keyword?.trim()) {
       toast.error('Keyword is required');
       return;
+    }
+    if (categoryPathValue.main_category.trim()) {
+      const check = validateCategoryPathHierarchy(categoryPathValue);
+      if (!check.valid) {
+        toast.error(check.error || 'Please select a valid category hierarchy.');
+        return;
+      }
     }
     try {
       await saveRule(editingId, formData);
@@ -82,13 +89,17 @@ export const CreditRules = () => {
 
   const executeDelete = async () => {
     if (ruleToDelete) {
-      await deleteRule(ruleToDelete);
-      setRuleToDelete(null);
-      toast.success('Rule deleted');
+      try {
+        await deleteRule(ruleToDelete);
+        setRuleToDelete(null);
+        toast.success('Rule deleted');
+      } catch (e: any) {
+        toast.error(e.message || 'Failed to delete rule');
+      }
     }
   };
 
-  if (rulesLoading || catLoading) {
+  if (rulesLoading) {
     return (
       <div className="flex items-center justify-center p-12">
         <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
@@ -118,7 +129,7 @@ export const CreditRules = () => {
           <h4 className="text-sm font-semibold text-primary uppercase tracking-wider mb-4">
             {isAdding ? 'Create New Rule' : 'Edit Rule'}
           </h4>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
             <div className="space-y-1">
               <label className="text-[10px] font-bold text-muted uppercase tracking-wider">Keyword *</label>
               <input
@@ -128,44 +139,6 @@ export const CreditRules = () => {
                 onChange={e => setFormData({ ...formData, keyword: e.target.value })}
                 className="w-full bg-background border border-border text-main text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-primary"
               />
-            </div>
-            
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold text-muted uppercase tracking-wider">Main Category</label>
-              <select
-                value={formData.main_category || ''}
-                onChange={e => setFormData({ ...formData, main_category: e.target.value, sub_category1: '', sub_category2: '' })}
-                className="w-full bg-background border border-border text-main text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-primary"
-              >
-                <option value="">Select Main Category...</option>
-                {departments.map(d => <option key={d} value={d}>{d}</option>)}
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold text-muted uppercase tracking-wider">Sub Category 1</label>
-              <select
-                value={formData.sub_category1 || ''}
-                onChange={e => setFormData({ ...formData, sub_category1: e.target.value, sub_category2: '' })}
-                disabled={!formData.main_category}
-                className="w-full bg-background border border-border text-main text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-primary disabled:opacity-50"
-              >
-                <option value="">Select Sub Category 1...</option>
-                {currentSections.map(d => <option key={d} value={d}>{d}</option>)}
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold text-muted uppercase tracking-wider">Sub Category 2</label>
-              <select
-                value={formData.sub_category2 || ''}
-                onChange={e => setFormData({ ...formData, sub_category2: e.target.value })}
-                disabled={!formData.sub_category1}
-                className="w-full bg-background border border-border text-main text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-primary disabled:opacity-50"
-              >
-                <option value="">Select Sub Category 2...</option>
-                {currentSub2s.map(d => <option key={d} value={d}>{d}</option>)}
-              </select>
             </div>
 
             <div className="space-y-1">
@@ -177,21 +150,40 @@ export const CreditRules = () => {
                 className="w-full bg-background border border-border text-main text-sm rounded-lg px-3 py-2 focus:outline-none focus:border-primary"
               />
             </div>
-            
-            <div className="flex items-end gap-2 pt-1 lg:col-span-1">
-              <button 
-                onClick={handleSave}
-                className="flex-1 flex items-center justify-center gap-2 bg-primary text-white py-2 rounded-lg text-sm font-medium shadow-md shadow-primary/20 hover:brightness-110 transition-all"
-              >
-                <Save size={16} /> Save
-              </button>
-              <button 
-                onClick={() => { setIsAdding(false); setEditingId(null); }}
-                className="flex-1 flex items-center justify-center gap-2 bg-background border border-border text-main py-2 rounded-lg text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-all"
-              >
-                <X size={16} /> Cancel
-              </button>
-            </div>
+          </div>
+
+          <div className="mb-4">
+            <CategoryPathSelector
+              value={categoryPathValue}
+              onChange={(nextPath) =>
+                setFormData(prev => ({
+                  ...prev,
+                  main_category: nextPath.main_category,
+                  sub_category1: nextPath.sub_category1,
+                  sub_category2: nextPath.sub_category2 ?? null,
+                  sub_category3: nextPath.sub_category3 ?? null,
+                  sub_category3_values: normalizePathLevel5Values(nextPath.sub_category3_values),
+                }))
+              }
+              canRemove={false}
+              showHeader={false}
+              variant="form"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 pt-1 max-w-xs">
+            <button
+              onClick={handleSave}
+              className="flex-1 flex items-center justify-center gap-2 bg-primary text-white py-2 rounded-lg text-sm font-medium shadow-md shadow-primary/20 hover:brightness-110 transition-all"
+            >
+              <Save size={16} /> Save
+            </button>
+            <button
+              onClick={() => { setIsAdding(false); setEditingId(null); }}
+              className="flex-1 flex items-center justify-center gap-2 bg-background border border-border text-main py-2 rounded-lg text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-all"
+            >
+              <X size={16} /> Cancel
+            </button>
           </div>
         </div>
       )}
@@ -241,11 +233,9 @@ export const CreditRules = () => {
                     <td className="py-3 px-4">
                       <div className="flex flex-col">
                         <span className="text-sm font-medium text-main">{rule.main_category || <span className="text-muted italic">Uncategorized</span>}</span>
-                        {(rule.sub_category1 || rule.sub_category2) && (
-                          <span className="text-xs text-muted mt-0.5 flex items-center gap-1">
-                            {rule.sub_category1} 
-                            {rule.sub_category2 && <span className="opacity-50">›</span>} 
-                            {rule.sub_category2}
+                        {(rule.sub_category1 || rule.sub_category2 || rule.sub_category3 || (rule.sub_category3_values && rule.sub_category3_values.length > 0)) && (
+                          <span className="text-xs text-muted mt-0.5">
+                            {formatCreditSubcategoryDisplay(rule)}
                           </span>
                         )}
                       </div>
@@ -262,7 +252,13 @@ export const CreditRules = () => {
                     <td className="py-3 px-4">
                       <div className="flex items-center justify-end gap-2">
                         <button 
-                          onClick={() => toggleRuleActive(rule.id, rule.is_active)}
+                          onClick={async () => {
+                            try {
+                              await toggleRuleActive(rule.id, rule.is_active);
+                            } catch (e: any) {
+                              toast.error(e.message || 'Failed to update rule status');
+                            }
+                          }}
                           title={rule.is_active ? "Disable Rule" : "Enable Rule"}
                           className={`p-1.5 rounded-md transition-colors ${
                             rule.is_active 
