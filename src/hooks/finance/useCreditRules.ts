@@ -44,7 +44,10 @@ export const useCreditRules = () => {
     fetchRules();
   }, [fetchRules]);
 
-  const saveRule = async (id: string | null, payload: Partial<CreditRule> & { is_active?: boolean }) => {
+  const saveRule = async (
+    id: string | null,
+    payload: Partial<CreditRule> & { is_active?: boolean }
+  ): Promise<{ id: string }> => {
     const keyword = (payload.keyword || '').trim();
     const dbPayload = {
       keyword,
@@ -59,9 +62,9 @@ export const useCreditRules = () => {
       is_active: payload.is_active ?? true
     };
 
-    const { error } = id
-      ? await supabase.from('credit_rules').update(dbPayload).eq('id', id)
-      : await supabase.from('credit_rules').insert([dbPayload]);
+    const { data, error } = id
+      ? await supabase.from('credit_rules').update(dbPayload).eq('id', id).select('id').single()
+      : await supabase.from('credit_rules').insert([dbPayload]).select('id').single();
 
     if (error) {
       if (error.code === '23505') {
@@ -71,6 +74,7 @@ export const useCreditRules = () => {
     }
 
     await fetchRules();
+    return { id: data.id };
   };
 
   const deleteRule = async (id: string) => {

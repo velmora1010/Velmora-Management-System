@@ -157,7 +157,7 @@ async function runTests() {
       throw new Error('Should not update for inactive rule');
     },
   });
-  assert.deepEqual(inactiveSummary, { totalEligible: 0, updated: 0, skipped: 0, failed: 0 });
+  assert.deepEqual(inactiveSummary, { totalEligible: 0, updated: 0, skipped: 0, failed: 0, failures: [] });
 
   // 4. Concurrent zero-affected-row update counted as skipped + partial batch failure counted as failed
   const partialCredits = [
@@ -174,7 +174,13 @@ async function runTests() {
     },
     concurrency: 2,
   });
-  assert.deepEqual(partialSummary, { totalEligible: 3, updated: 1, skipped: 1, failed: 1 });
+  assert.deepEqual(partialSummary, {
+    totalEligible: 3,
+    updated: 1,
+    skipped: 1,
+    failed: 1,
+    failures: [{ creditId: 'p3', error: 'Simulated network timeout' }],
+  });
 
   // 5. Concurrent reprocessing lock for same ruleId
   let releaseFirst!: () => void;
@@ -256,6 +262,158 @@ async function runTests() {
   assert.equal(mappedCombined[1].categorization_source, 'unassigned');
   assert.equal(mappedCombined[1].manually_edited, false);
   assert.equal(mappedCombined[1].matched_rule_id, null);
+
+  // 7. Keyword change on existing rule: orphaned matched_rule_id credits fall back to next winning rule or Uncategorized
+  const fallbackRule = makeRule({
+    id: 'rule-fallback',
+    keyword: 'neft',
+    main_category: 'Transfers',
+    sub_category1: 'NEFT',
+    sub_category2: 'Domestic',
+    sub_category3: 'Bank',
+    sub_category3_values: ['HDFC'],
+    priority: 80,
+  });
+  const renamedRule = makeRule({
+    id: 'rule-razorpay',
+    keyword: 'cashfree', // keyword changed away from 'razorpay'
+    main_category: 'Sales',
+    sub_category1: 'Online',
+    sub_category2: 'Gateway',
+    sub_category3: 'Cashfree',
+    sub_category3_values: ['Cashfree'],
+    priority: 50,
+  });
+
+  const kwChangeUpdates: Array<{ creditId: string; payload: CreditRuleUpdatePayload }> = [];
+  const kwChangeSummary = await reprocessCreditRule(
+    [
+      makeCredit({
+        id: 'kw-new-match',
+        notes: 'cashfree settlement',
+        categorization_source: 'unassigned',
+      }),
+      makeCredit({
+        id: 'kw-orphan-fallback',
+        notes: 'neft razorpay payout',
+        main_category: 'Sales',
+        categorization_source: 'auto_rule',
+        matched_rule_id: 'rule-razorpay',
+      }),
+      makeCredit({
+        id: 'kw-orphan-uncat',
+        notes: 'razorpay only payout',
+        main_category: 'Sales',
+        sub_category1: 'Online',
+        sub_category2: 'Gateway',
+        sub_category3: 'Website',
+        sub_category3_values: ['Razorpay'],
+        categorization_source: 'auto_rule',
+        matched_rule_id: 'rule-razorpay',
+      }),
+      makeCredit({
+        id: 'kw-manual-protected',
+        notes: 'razorpay manual',
+        main_category: 'ManualDept',
+        manually_edited: true,
+        categorization_source: 'manual',
+        matched_rule_id: 'rule-razorpay',
+      }),
+    ],
+    'rule-razorpay',
+    {
+      fetchActiveRules: async () => [renamedRule, fallbackRule],
+      updateCreditRow: async (creditId, payload) => {
+        kwChangeUpdates.push({ creditId, payload });
+        return { updatedCount: 1 };
+      },
+    }
+  );
+
+  assert.equal(kwChangeSummary.updated, 3);
+  assert.equal(kwChangeSummary.skipped, 1);
+  assert.equal(kwChangeSummary.failed, 0);
+  assert.deepEqual(kwChangeSummary.failures, []);
+
+  const newMatchUpd = kwChangeUpdates.find(u => u.creditId === 'kw-new-match')!.payload;
+  assert.equal(newMatchUpd.matched_rule_id, 'rule-razorpay');
+  assert.deepEqual(newMatchUpd.sub_category3_values, ['Cashfree']);
+
+  const fallbackUpd = kwChangeUpdates.find(u => u.creditId === 'kw-orphan-fallback')!.payload;
+  assert.equal(fallbackUpd.matched_rule_id, 'rule-fallback');
+  assert.equal(fallbackUpd.main_category, 'Transfers');
+  assert.deepEqual(fallbackUpd.sub_category3_values, ['HDFC']);
+
+  const uncatUpd = kwChangeUpdates.find(u => u.creditId === 'kw-orphan-uncat')!.payload;
+  assert.equal(uncatUpd.main_category, 'Uncategorized');
+  assert.equal(uncatUpd.categorization_source, 'unassigned');
+  assert.equal(uncatUpd.matched_rule_id, null);
+  assert.deepEqual(uncatUpd.sub_category3_values, []);
+
+  // 8. Rule deactivation: rule absent from activeRules re-evaluates matched_rule_id credits
+  const deactUpdates: Array<{ creditId: string; payload: CreditRuleUpdatePayload }> = [];
+  const deactSummary = await reprocessCreditRule(
+    [
+      makeCredit({
+        id: 'deact-fallback',
+        notes: 'neft payout',
+        main_category: 'Sales',
+        categorization_source: 'auto_rule',
+        matched_rule_id: 'rule-razorpay',
+      }),
+      makeCredit({
+        id: 'deact-uncat',
+        notes: 'razorpay settlement',
+        main_category: 'Sales',
+        categorization_source: 'auto_rule',
+        matched_rule_id: 'rule-razorpay',
+      }),
+      makeCredit({
+        id: 'deact-unknown-protected',
+        notes: 'razorpay unknown',
+        main_category: 'Legacy',
+        categorization_source: 'unknown',
+        matched_rule_id: 'rule-razorpay',
+      }),
+    ],
+    'rule-razorpay',
+    {
+      fetchActiveRules: async () => [fallbackRule], // rule-razorpay is deactivated
+      updateCreditRow: async (creditId, payload) => {
+        deactUpdates.push({ creditId, payload });
+        return { updatedCount: 1 };
+      },
+    }
+  );
+
+  assert.equal(deactSummary.updated, 2);
+  assert.equal(deactSummary.skipped, 1);
+  assert.equal(deactUpdates.find(u => u.creditId === 'deact-fallback')!.payload.matched_rule_id, 'rule-fallback');
+  assert.equal(deactUpdates.find(u => u.creditId === 'deact-uncat')!.payload.categorization_source, 'unassigned');
+  assert.equal(deactUpdates.find(u => u.creditId === 'deact-uncat')!.payload.main_category, 'Uncategorized');
+
+  // 9. Partial failure details preserve successful updates and report failures
+  const failureDetailsSummary = await reprocessCreditRule(
+    [
+      makeCredit({ id: 'pf-ok', notes: 'razorpay ok', categorization_source: 'unassigned' }),
+      makeCredit({ id: 'pf-err', notes: 'razorpay archived', categorization_source: 'unassigned' }),
+    ],
+    targetRule.id,
+    {
+      fetchActiveRules: async () => [targetRule],
+      updateCreditRow: async creditId => {
+        if (creditId === 'pf-err') {
+          return { updatedCount: 0, error: 'Selected Finance category path is archived.' };
+        }
+        return { updatedCount: 1 };
+      },
+    }
+  );
+  assert.equal(failureDetailsSummary.updated, 1);
+  assert.equal(failureDetailsSummary.failed, 1);
+  assert.deepEqual(failureDetailsSummary.failures, [
+    { creditId: 'pf-err', error: 'Selected Finance category path is archived.' },
+  ]);
 
   console.log('ALL CREDIT REEVALUATION TESTS PASSED.');
 }

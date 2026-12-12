@@ -16,7 +16,11 @@ export const CreditRules = () => {
 
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [ruleToReprocess, setRuleToReprocess] = useState<{ id: string; keyword: string } | null>(null);
+  const [ruleToReprocess, setRuleToReprocess] = useState<{
+    id: string;
+    keyword: string;
+    mode: 'created' | 'updated' | 'deactivated';
+  } | null>(null);
   const [isReprocessing, setIsReprocessing] = useState(false);
   const isReprocessingRef = useRef(false);
   const [reprocessResult, setReprocessResult] = useState<(CreditReevaluationSummary & { keyword: string }) | null>(null);
@@ -85,21 +89,28 @@ export const CreditRules = () => {
       }
     }
     try {
-      const updatedRuleId = editingId;
+      const wasEditing = Boolean(editingId);
       const savedKeyword = formData.keyword.trim();
-      const shouldPromptReprocess = Boolean(
-        updatedRuleId &&
-        formData.is_active !== false &&
-        categoryPathValue.main_category.trim()
-      );
+      const isRuleActive = formData.is_active !== false;
+      const hasCategory = Boolean(categoryPathValue.main_category.trim());
 
-      await saveRule(editingId, formData);
+      const { id: savedRuleId } = await saveRule(editingId, formData);
       toast.success('Rule saved successfully');
       setIsAdding(false);
       setEditingId(null);
 
-      if (shouldPromptReprocess && updatedRuleId) {
-        setRuleToReprocess({ id: updatedRuleId, keyword: savedKeyword });
+      if (savedRuleId && isRuleActive && hasCategory) {
+        setRuleToReprocess({
+          id: savedRuleId,
+          keyword: savedKeyword,
+          mode: wasEditing ? 'updated' : 'created',
+        });
+      } else if (wasEditing && savedRuleId && !isRuleActive) {
+        setRuleToReprocess({
+          id: savedRuleId,
+          keyword: savedKeyword,
+          mode: 'deactivated',
+        });
       }
     } catch (e: any) {
       toast.error(e.message || 'Failed to save rule');
@@ -299,6 +310,19 @@ export const CreditRules = () => {
                           onClick={async () => {
                             try {
                               await toggleRuleActive(rule.id, rule.is_active);
+                              if (rule.is_active) {
+                                setRuleToReprocess({
+                                  id: rule.id,
+                                  keyword: rule.keyword,
+                                  mode: 'deactivated',
+                                });
+                              } else if (rule.main_category) {
+                                setRuleToReprocess({
+                                  id: rule.id,
+                                  keyword: rule.keyword,
+                                  mode: 'updated',
+                                });
+                              }
                             } catch (e: any) {
                               toast.error(e.message || 'Failed to update rule status');
                             }
@@ -353,17 +377,33 @@ export const CreditRules = () => {
       )}
 
       {reprocessResult && (
-        <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200">
-          <div>
-            <span className="font-semibold text-white">Reprocessing summary for "{reprocessResult.keyword}": </span>
-            <span>
-              Eligible: <strong>{reprocessResult.totalEligible}</strong> · Updated:{' '}
-              <strong className="text-emerald-400">{reprocessResult.updated}</strong> · Skipped:{' '}
-              <strong className="text-slate-300">{reprocessResult.skipped}</strong> · Failed:{' '}
-              <strong className={reprocessResult.failed > 0 ? 'text-rose-400' : 'text-slate-300'}>
-                {reprocessResult.failed}
-              </strong>
-            </span>
+        <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-xs text-slate-200">
+          <div className="space-y-1.5">
+            <div>
+              <span className="font-semibold text-white">Reprocessing summary for "{reprocessResult.keyword}": </span>
+              <span>
+                Eligible: <strong>{reprocessResult.totalEligible}</strong> · Updated:{' '}
+                <strong className="text-emerald-400">{reprocessResult.updated}</strong> · Skipped:{' '}
+                <strong className="text-slate-300">{reprocessResult.skipped}</strong> · Failed:{' '}
+                <strong className={reprocessResult.failed > 0 ? 'text-rose-400' : 'text-slate-300'}>
+                  {reprocessResult.failed}
+                </strong>
+              </span>
+            </div>
+            {reprocessResult.failures.length > 0 && (
+              <div className="text-rose-300/90 space-y-0.5">
+                {Object.entries(
+                  reprocessResult.failures.reduce<Record<string, number>>((acc, f) => {
+                    acc[f.error] = (acc[f.error] || 0) + 1;
+                    return acc;
+                  }, {})
+                ).map(([errMsg, count]) => (
+                  <div key={errMsg}>
+                    • {errMsg} ({count} {count === 1 ? 'record' : 'records'})
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -378,13 +418,27 @@ export const CreditRules = () => {
 
       <ConfirmModal
         isOpen={!!ruleToReprocess}
-        title="Apply Updated Rule to Existing Credits?"
+        title={
+          ruleToReprocess?.mode === 'created'
+            ? 'Apply New Rule to Existing Credits?'
+            : ruleToReprocess?.mode === 'deactivated'
+              ? 'Re-evaluate Credits Matched by Deactivated Rule?'
+              : 'Apply Updated Rule to Existing Credits?'
+        }
         message={
           ruleToReprocess
-            ? `Do you want to apply the updated rule for "${ruleToReprocess.keyword}" to eligible existing Credit transactions? Manually edited and unknown-provenance historical transactions will NOT be overwritten.`
+            ? ruleToReprocess.mode === 'deactivated'
+              ? `Rule "${ruleToReprocess.keyword}" was deactivated. Re-evaluate eligible credits previously matched by this rule against remaining active rules (or reset to Uncategorized)? Manually edited and unknown-provenance historical transactions will NOT be overwritten.`
+              : `Do you want to apply the ${ruleToReprocess.mode === 'created' ? 'new' : 'updated'} rule for "${ruleToReprocess.keyword}" to eligible existing Credit transactions? Manually edited and unknown-provenance historical transactions will NOT be overwritten.`
             : ''
         }
-        confirmText={isReprocessing ? 'Applying...' : 'Apply to Eligible Credits'}
+        confirmText={
+          isReprocessing
+            ? 'Applying...'
+            : ruleToReprocess?.mode === 'deactivated'
+              ? 'Re-evaluate Matched Credits'
+              : 'Apply to Eligible Credits'
+        }
         onConfirm={executeReprocessRule}
         onClose={() => {
           if (!isReprocessing) setRuleToReprocess(null);
