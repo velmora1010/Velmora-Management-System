@@ -1,6 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../../lib/supabase';
 import { SUPABASE_TABLES } from '../../config/supabaseTables';
+import { fetchAllPaginated } from '../../modules/finance/services/supabasePaginationUtils';
+import {
+  archiveFinanceCategoryNode,
+  type CategoryArchiveRpcResult,
+  type CategoryDeleteTarget,
+} from '../../modules/finance/services/categoryDeleteService';
 
 export interface FinanceCategoryRow {
   id: string;
@@ -20,18 +26,20 @@ export const useFinanceCategories = () => {
     setIsLoading(true);
     try {
       console.log('Loading Finance Categories from Supabase...');
-      const { data, error } = await supabase
-        .from(SUPABASE_TABLES.financeCategories)
-        .select('*')
-        .neq('status', 'archived')
-        .order('main')
-        .order('sub1')
-        .order('sub2');
+      const data = await fetchAllPaginated((from, to) =>
+        supabase
+          .from(SUPABASE_TABLES.financeCategories)
+          .select('*')
+          .neq('status', 'archived')
+          .order('main')
+          .order('sub1')
+          .order('sub2')
+          .order('id')
+          .range(from, to)
+      );
 
-      if (error) throw error;
-      
       if (data) {
-        setCategories(data.map(r => ({
+        setCategories(data.map((r: any) => ({
           id: r.id,
           main: r.main,
           sub1: r.sub1,
@@ -124,6 +132,14 @@ export const useFinanceCategories = () => {
     await fetchCategories();
   };
 
+  const archiveCategoryNode = async (target: CategoryDeleteTarget): Promise<CategoryArchiveRpcResult> => {
+    const result = await archiveFinanceCategoryNode(target);
+    if (result.deleted) {
+      await fetchCategories();
+    }
+    return result;
+  };
+
   return {
     categories,
     isLoading,
@@ -133,6 +149,7 @@ export const useFinanceCategories = () => {
     uniqueSub3,
     fetchCategories,
     saveCategoryRow,
-    archiveCategory
+    archiveCategory,
+    archiveCategoryNode
   };
 };
