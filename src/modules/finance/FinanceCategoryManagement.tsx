@@ -5,6 +5,12 @@ import { ConfirmModal } from '../../components/ui/ConfirmModal';
 import toast from 'react-hot-toast';
 import { searchCategoryPaths, type CategorySearchResult } from './services/categorySearchUtils';
 import { exportFinanceCategoriesToExcel } from './services/categoryExcelExportUtils';
+import {
+  buildCategoryDeleteTarget,
+  formatCategoryDeleteBlockedMessage,
+  formatCategoryDeleteError,
+  type CategoryDeleteTarget,
+} from './services/categoryDeleteService';
 
 export const FinanceCategoryManagement = () => {
   const {
@@ -12,7 +18,7 @@ export const FinanceCategoryManagement = () => {
     isLoading,
     fetchCategories,
     saveCategoryRow,
-    archiveCategory
+    archiveCategoryNode
   } = useFinanceCategories();
 
   // Selected paths
@@ -41,7 +47,9 @@ export const FinanceCategoryManagement = () => {
 
   // Delete State
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
-  const [categoryToDelete, setCategoryToDelete] = useState<string | null>(null);
+  const [categoryToDelete, setCategoryToDelete] = useState<CategoryDeleteTarget | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const isDeletingRef = useRef(false);
 
   // --- Derived Data ---
   
@@ -199,19 +207,62 @@ export const FinanceCategoryManagement = () => {
   };
 
   const handleDeleteTrigger = (level: number, val: string, id?: string) => {
-    if (id) {
-      setCategoryToDelete(id);
-      setIsConfirmOpen(true);
-    } else {
-      toast.error('You can only delete leaf nodes directly.');
+    if (level === 5 && !id) {
+      toast.error('Unable to identify category row for deletion.');
+      return;
     }
+    const target = buildCategoryDeleteTarget({
+      level,
+      value: val,
+      rowId: id,
+      selectedDept,
+      selectedCat,
+      selectedSub1,
+      selectedSub2,
+    });
+    setCategoryToDelete(target);
+    setIsConfirmOpen(true);
   };
 
   const executeDelete = async () => {
-    if (categoryToDelete) {
-      await archiveCategory(categoryToDelete);
+    if (!categoryToDelete || isDeletingRef.current) return;
+    isDeletingRef.current = true;
+    setIsDeleting(true);
+    try {
+      const result = await archiveCategoryNode(categoryToDelete);
+      if (result.deleted) {
+        if (categoryToDelete.level === 1 && selectedDept === categoryToDelete.name) {
+          setSelectedDept('');
+          setSelectedCat('');
+          setSelectedSub1('');
+          setSelectedSub2('');
+          setSelectedSub3('');
+        } else if (categoryToDelete.level === 2 && selectedCat === categoryToDelete.name) {
+          setSelectedCat('');
+          setSelectedSub1('');
+          setSelectedSub2('');
+          setSelectedSub3('');
+        } else if (categoryToDelete.level === 3 && selectedSub1 === categoryToDelete.name) {
+          setSelectedSub1('');
+          setSelectedSub2('');
+          setSelectedSub3('');
+        } else if (categoryToDelete.level === 4 && selectedSub2 === categoryToDelete.name) {
+          setSelectedSub2('');
+          setSelectedSub3('');
+        } else if (categoryToDelete.level === 5 && selectedSub3 === categoryToDelete.name) {
+          setSelectedSub3('');
+        }
+        toast.success(`Deleted "${categoryToDelete.name}" (${categoryToDelete.pathLabel}).`);
+      } else {
+        toast.error(formatCategoryDeleteBlockedMessage(categoryToDelete, result));
+      }
       setCategoryToDelete(null);
-      toast.success('Deleted successfully!');
+      setIsConfirmOpen(false);
+    } catch (err) {
+      toast.error(formatCategoryDeleteError(err));
+    } finally {
+      isDeletingRef.current = false;
+      setIsDeleting(false);
     }
   };
 
@@ -295,21 +346,22 @@ export const FinanceCategoryManagement = () => {
                         setEditingId(isRowObj ? rowId! : `${level}-${val}`);
                         setEditValue(val);
                       }}
+                      title={`Edit ${val}`}
                       className={`p-1.5 rounded-md transition-colors ${isSelected ? 'hover:bg-white/20' : 'hover:bg-black/10 dark:hover:bg-white/10'}`}
                     >
                       <Edit2 size={14} />
                     </button>
-                    {isRowObj && (
-                      <button 
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteTrigger(level, val, rowId);
-                        }}
-                        className={`p-1.5 rounded-md transition-colors ${isSelected ? 'hover:bg-white/20 text-red-200' : 'hover:bg-black/10 dark:hover:bg-white/10 text-red-500'}`}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
+                    <button 
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteTrigger(level, val, rowId);
+                      }}
+                      title={`Delete ${val}`}
+                      aria-label={`Delete ${val}`}
+                      className={`p-1.5 rounded-md transition-colors ${isSelected ? 'hover:bg-white/20 text-red-200' : 'hover:bg-black/10 dark:hover:bg-white/10 text-red-500'}`}
+                    >
+                      <Trash2 size={14} />
+                    </button>
                     {!isRowObj && (
                       <ChevronRight size={16} className={isSelected ? 'text-white' : 'text-muted'} />
                     )}
@@ -507,13 +559,19 @@ export const FinanceCategoryManagement = () => {
 
       <ConfirmModal
         isOpen={isConfirmOpen}
-        title="Archive Sub Category 3"
-        message="Are you sure you want to archive this leaf category? This cannot be undone."
-        confirmText="Archive"
+        title={categoryToDelete ? `Delete "${categoryToDelete.name}"?` : 'Delete Category'}
+        message={
+          categoryToDelete
+            ? `Are you sure you want to delete "${categoryToDelete.name}" (${categoryToDelete.pathLabel})? Deletion will be blocked if it has child categories or is referenced by any transactions or automation rules.`
+            : 'Are you sure you want to delete this category?'
+        }
+        confirmText={isDeleting ? 'Deleting...' : 'Delete'}
         onConfirm={executeDelete}
         onClose={() => {
-          setIsConfirmOpen(false);
-          setCategoryToDelete(null);
+          if (!isDeleting) {
+            setIsConfirmOpen(false);
+            setCategoryToDelete(null);
+          }
         }}
       />
     </div>
