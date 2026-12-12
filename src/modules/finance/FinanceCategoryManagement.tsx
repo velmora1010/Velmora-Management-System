@@ -206,6 +206,11 @@ export const FinanceCategoryManagement = () => {
     }
   };
 
+  const handleCancelEdit = () => {
+    setEditingId(null);
+    setEditValue('');
+  };
+
   const handleDeleteTrigger = (level: number, val: string, id?: string) => {
     if (level === 5 && !id) {
       toast.error('Unable to identify category row for deletion.');
@@ -322,18 +327,32 @@ export const FinanceCategoryManagement = () => {
                 }`}
               >
                 {isEditing ? (
-                  <input
-                    type="text"
-                    autoFocus
-                    value={editValue}
-                    onChange={e => setEditValue(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter') handleEditSubmit(level, val);
-                      if (e.key === 'Escape') setEditingId(null);
-                    }}
-                    onClick={e => e.stopPropagation()}
-                    className="w-full bg-background text-main text-sm px-2 py-1 rounded outline-none border border-primary text-black dark:text-white"
-                  />
+                  <div className="flex items-center gap-1.5 w-full" onClick={e => e.stopPropagation()}>
+                    <input
+                      type="text"
+                      autoFocus
+                      value={editValue}
+                      onChange={e => setEditValue(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') handleEditSubmit(level, val);
+                        if (e.key === 'Escape') handleCancelEdit();
+                      }}
+                      onClick={e => e.stopPropagation()}
+                      className="w-full min-w-0 flex-1 bg-background text-main text-sm px-2 py-1 rounded outline-none border border-primary text-black dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCancelEdit();
+                      }}
+                      title={`Cancel editing ${val}`}
+                      aria-label={`Cancel editing ${val}`}
+                      className={`p-1.5 rounded-md shrink-0 transition-colors ${isSelected ? 'hover:bg-white/20 text-white' : 'hover:bg-black/10 dark:hover:bg-white/10 text-muted hover:text-main'}`}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
                 ) : (
                   <span className="text-sm font-medium truncate pr-2 flex-1">{val}</span>
                 )}
